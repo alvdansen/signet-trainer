@@ -109,6 +109,11 @@ def test_resolve_arm_mirrors_the_dispatch_ladder() -> None:
     assert resolve_arm("preprocess", "ltx") == "preprocess"
     assert resolve_arm("preprocess", "h3") == "h3_preprocess"
     assert resolve_arm("preprocess", "qwen_edit") == "qwen_edit_preprocess"
+    assert resolve_arm("train", "qwen_image") == "qwen_image_train"
+    assert resolve_arm("preprocess", "qwen_image") == "qwen_image_preprocess"
+    # sample is FENCED at the entrypoint for qwen_image (deferred arm) — but the cost print runs
+    # BEFORE the fence and still needs a priceable name, the same shape as wan's single-arm answer.
+    assert resolve_arm("sample", "qwen_image") == "qwen_image_train"
     assert resolve_arm("fuse", "ltx") == "fuse"
     assert resolve_arm("restore", "ltx") == "restore"
     assert resolve_arm("backup", "ltx") == "backup_sync"
@@ -122,7 +127,7 @@ def test_resolve_arm_mirrors_the_dispatch_ladder() -> None:
     assert resolve_arm("preprocess", "wan") == "wan_train"
     # every resolvable (mode, family) pair must be priceable.
     for mode in ("train", "sample", "preprocess", "fuse", "restore", "backup"):
-        for family in ("ltx", "h3", "qwen_edit", "wan"):
+        for family in ("ltx", "h3", "qwen_edit", "qwen_image", "wan"):
             assert resolve_arm(mode, family) in ARM_MAX_RETRIES
 
 

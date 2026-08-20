@@ -779,6 +779,81 @@ def _qwen_edit_config_gaps(cfg: object, *, mode: str) -> list[str]:
     return gaps
 
 
+
+
+_QWEN_IMAGE_STAGE_MODULES: dict[str, tuple[str, ...]] = {
+    "preprocess": (
+        "signet_trainer.models.qwen_edit_loader",  # arch-shared loaders (same checkpoint classes)
+        "signet_trainer.prep.qwen_image_encode",
+        "signet_trainer.prep.qwen_edit_encode",  # the reused VAE/image path
+    ),
+    "train": (
+        "signet_trainer.models.qwen_edit_loader",
+        "signet_trainer.train.qwen_image_step",
+        "signet_trainer.train.family_hooks",
+        "signet_trainer.conditioning.qwen_edit_packing",
+        "signet_trainer.prep.qwen_image_encode",  # the empty-caption filename constant
+    ),
+    # NO "sample" entry — the render arm is DEFERRED and mode: sample is FENCED before dispatch.
+}
+
+
+def _qwen_image_stage_readiness(mode: str) -> None:
+    """The qwen_image twin of ``_qwen_edit_stage_readiness`` — find_spec only, $0, same position."""
+    import importlib.util  # noqa: PLC0415
+
+    missing = [
+        name
+        for name in _QWEN_IMAGE_STAGE_MODULES[mode]
+        if importlib.util.find_spec(name) is None
+    ]
+    if missing:
+        raise SystemExit(
+            f"[signet-entrypoint] the qwen_image {mode!r} stage imports {missing}, which do not "
+            f"exist in this tree. An unlanded module aborts HERE — after the approval pause, "
+            f"before any dispatch, at $0 — rather than as a ModuleNotFoundError inside a metered "
+            f"container."
+        )
+
+
+def _qwen_image_encode_params(cfg: object) -> dict[str, object] | None:
+    """EVERY required kwarg of ``fns.qwen_image_preprocess`` — the ``_qwen_edit_encode_params``
+    shape with the control threading gone (ten parameters, all REQUIRED, no defaults)."""
+    if cfg.model.family != "qwen_image":
+        return None
+    for name in ("vae_id", "text_encoder_id"):
+        if getattr(cfg.model, name) is None:
+            raise SystemExit(
+                f"[signet-entrypoint] model.{name} is unset on a family: qwen_image config. The "
+                f"pre-encode loads the Qwen-Image VAE and the text encoder as separate components "
+                f"under WEIGHTS_DIR. Aborting before any dispatch — nothing was spent."
+            )
+    if not cfg.model.pipeline_root_id:
+        raise SystemExit(
+            "[signet-entrypoint] model.pipeline_root_id is unset on a family: qwen_image config. "
+            "The TOKENIZER is a pipeline-root component (<root>/tokenizer/) and cannot be composed "
+            "from model.text_encoder_id. Add e.g. `pipeline_root_id: qwen-image`."
+        )
+    if not cfg.data.metadata_path:
+        raise SystemExit(
+            "[signet-entrypoint] data.metadata_path is unset — the pre-encode walks the manifest. "
+            "Aborting before any dispatch."
+        )
+    width, height, _frames = cfg.training_dims
+    return {
+        "metadata_path": cfg.data.metadata_path,
+        "output_dir": cfg.data.preprocessed_data_root,
+        "cache_text_embeddings": cfg.qwen_image.cache_text_embeddings,
+        "text_embed_dim": cfg.qwen_image.text_embed_dim,
+        "target_width": width,
+        "target_height": height,
+        "model_id": cfg.model.model_id,
+        "vae_id": cfg.model.vae_id,
+        "text_encoder_id": cfg.model.text_encoder_id,
+        "pipeline_root_id": cfg.model.pipeline_root_id,
+    }
+
+
 def _qwen_edit_refuse_on_gaps(cfg: object, *, mode: str) -> None:
     """Abort pre-dispatch, naming every gap at once, when a qwen_edit config cannot drive ``mode``.
 
@@ -1526,6 +1601,19 @@ def main(config: str, approve: bool = False, mode: str = "train") -> None:
     if cfg.model.family == "wan" and mode != _WAN_SUPPORTED_MODE:
         _wan_refuse_on_gaps(cfg, mode=mode)
 
+    # Family #5 fence: the sample/render arm is DEFERRED by scope ruling (the band is read through
+    # the proven local diffusers path meanwhile). Same position and shape as the wan fence: after
+    # _require_approval, before any dispatch, $0.
+    if cfg.model.family == "qwen_image" and mode == "sample":
+        raise SystemExit(
+            "[signet-entrypoint] mode 'sample' is not yet served for family qwen_image — the "
+            "render arm is DEFERRED (see configs/qwen_image.example.yaml). Checkpoints are plain "
+            "PEFT adapters; read the band locally with diffusers "
+            "(QwenImagePipeline.load_lora_weights after the diffusion_model.->transformer. prefix "
+            "swap) until the arm lands. Aborting AFTER the approval pause and BEFORE any "
+            "dispatch: nothing was spent."
+        )
+
     if mode == "sample" and cfg.model.family == "h3":
         # Phase-10 (H3-07) H3 arm of the SAME mode: base-vs-adapter Ref2VA renders at one seed plus
         # the automated ``max|delta velocity|`` floor (D-10-SCOPEGUARD). Routed by family, NOT by a
@@ -1685,6 +1773,32 @@ def main(config: str, approve: bool = False, mode: str = "train") -> None:
             fc,
             cfg.modal.dispatch_watch_seconds,
             "qwen_edit_preprocess",
+            ledger_path=ledger_path,
+            est_usd=decision.est_usd,
+        )
+    elif mode == "preprocess" and cfg.model.family == "qwen_image":
+        # Family #5 arm of the SAME mode — routed by family, not a new mode value. The threading
+        # burden sits in _qwen_image_encode_params, bound to a local before the dispatch.
+        from signet_trainer.modal.fns import qwen_image_preprocess
+
+        _qwen_image_stage_readiness("preprocess")
+        qwen_image_params = _qwen_image_encode_params(cfg)
+        assert qwen_image_params is not None  # family was just checked by this arm's condition
+        qwen_image_preprocess_timeout_s = int(cfg.modal.est_hours * cfg.modal.timeout_margin * 3600)
+        print(
+            "[signet-entrypoint] APPROVED — config valid, dry-run passed, cost within guardrail. "
+            "Dispatching qwen_image_preprocess.spawn() (gated, family: qwen_image); the two-phase "
+            "encode writes qwen_image_conditions/ (TEXT-ONLY, base template drop_idx asserted on "
+            "the live tokenizer) then qwen_image_latents/ + the empty-caption payload, and "
+            "commits. ⚠ UNVALIDATED-ON-WEIGHTS family."
+        )
+        fc = qwen_image_preprocess.with_options(timeout=qwen_image_preprocess_timeout_s).spawn(
+            **qwen_image_params
+        )
+        _watch_dispatch(
+            fc,
+            cfg.modal.dispatch_watch_seconds,
+            "qwen_image_preprocess",
             ledger_path=ledger_path,
             est_usd=decision.est_usd,
         )
@@ -1906,6 +2020,32 @@ def main(config: str, approve: bool = False, mode: str = "train") -> None:
             fc,
             cfg.modal.dispatch_watch_seconds,
             "qwen_edit_train",
+            ledger_path=ledger_path,
+            est_usd=decision.est_usd,
+        )
+    elif cfg.model.family == "qwen_image":
+        # Family #5 arm of the DEFAULT train mode. Takes the recipe BY VALUE, re-parsed
+        # in-container; .spawn sits strictly after _require_approval. ⚠ UNVALIDATED-ON-WEIGHTS.
+        from signet_trainer.modal.fns import qwen_image_train
+
+        _qwen_image_stage_readiness("train")
+        qwen_image_train_timeout_s = int(cfg.modal.est_hours * cfg.modal.timeout_margin * 3600)
+        print(
+            "[signet-entrypoint] APPROVED — config valid, dry-run passed, cost within guardrail. "
+            "Dispatching qwen_image_train.spawn() (gated, family: qwen_image); checkpoints commit "
+            "under <output_dir>/. The arch gate fires inside the stage — 840 targets across all "
+            "fourteen leaves — before any training spend.\n"
+            f"[signet-entrypoint] ⚠ COST BASIS: est_hours={cfg.modal.est_hours:g} is a DECLARED "
+            f"estimate — no base-Qwen-Image steps/hour figure has been measured on an A100 in "
+            f"this program (the A6000 reference measured 3.68 s/it; H100 ~1.9 s/it per the "
+            f"paper). ⚠ FIRST-RUN GATE: this family is UNVALIDATED-ON-WEIGHTS — read the band at "
+            f"~step 250 and confirm the primed behaviour before building a chain on it."
+        )
+        fc = qwen_image_train.with_options(timeout=qwen_image_train_timeout_s).spawn(config_text)
+        _watch_dispatch(
+            fc,
+            cfg.modal.dispatch_watch_seconds,
+            "qwen_image_train",
             ledger_path=ledger_path,
             est_usd=decision.est_usd,
         )

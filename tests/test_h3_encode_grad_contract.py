@@ -512,6 +512,19 @@ _FORWARD_SITE_REGISTRY: dict[tuple[str, str, str, str | None], tuple[str, str]] 
     # This block is the point of the registry. The H3 leg inherited D-10-DEF-10's SITE and not its
     # RULE and paid for it again; family #3 arrives already classified, because the scan named these
     # three the first time the suite ran after prep/qwen_edit_encode.py existed.
+    ("prep/qwen_image_encode.py", "encode_qwen_image_text_conditions", "text_encoder", None): (
+        _GRAD_FREE_REQUIRED,
+        "family #5's Qwen2.5-VL forward — text-only (no vision inputs), same retained-graph "
+        "reason as the qwen_edit sibling.",
+    ),
+    ("prep/qwen_image_encode.py", "encode_qwen_image_text_conditions", "tokenizer", None): (
+        _NOT_A_MODEL_FORWARD,
+        "Qwen2Tokenizer.__call__ — tokenization only, no model weights.",
+    ),
+    ("prep/qwen_image_encode.py", "assert_qwen_image_template_parity", "tokenizer", None): (
+        _NOT_A_MODEL_FORWARD,
+        "the template-parity count — tokenization only, no model weights.",
+    ),
     ("prep/qwen_edit_encode.py", "encode_qwen_edit_latents", "vae", "encode"): (
         _GRAD_FREE_REQUIRED,
         "AutoencoderKLQwenImage — the chokepoint every target and control image routes through.",

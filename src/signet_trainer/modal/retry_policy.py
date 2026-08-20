@@ -31,6 +31,8 @@ ARM_MAX_RETRIES: dict[str, int] = {
     "qwen_edit_preprocess": 0,
     "qwen_edit_train": 10,  # same resumable-round contract as train / h3_train.
     "qwen_edit_sample": 0,  # deliberately no retries — same shape as h3_sample minus the retries.
+    "qwen_image_preprocess": 0,
+    "qwen_image_train": 10,  # same resumable-round contract as train / h3_train / qwen_edit_train.
     # wan_train carries NO retries, DELIBERATELY (fns.py's own decorator comment): musubi's resume
     # semantics are unverified here, so a retry over an unverified resume is not a safety feature.
     "wan_train": 0,
@@ -67,9 +69,15 @@ def resolve_arm(mode: str, family: str) -> str:
             return f"h3_{mode}"
         if family == "qwen_edit":
             return f"qwen_edit_{mode}"
+        if family == "qwen_image":
+            # sample resolves to a priceable name for the cost print that runs BEFORE the
+            # entrypoint's sample fence (the wan-shape reason); the fence still refuses dispatch.
+            return "qwen_image_preprocess" if mode == "preprocess" else "qwen_image_train"
         return mode
     if family == "h3":
         return "h3_train"
     if family == "qwen_edit":
         return "qwen_edit_train"
+    if family == "qwen_image":
+        return "qwen_image_train"
     return "train"

@@ -106,6 +106,13 @@ _PRECOMPUTED_SOURCE_OUTPUT_KEYS: dict[str, str] = {
     "qwen_edit_latents": "qwen_edit_latent_conditions",
     "qwen_edit_conditions": "qwen_edit_text_conditions",
     "qwen_edit_control_latents": "qwen_edit_control_latent_conditions",
+    # ── base Qwen-Image (family #5) — TWO sources, no control block. Same conventions as the
+    # qwen_edit trio above, including the allowlist stance: NEITHER dir joins
+    # ``_VIDEO_LATENT_SOURCE_DIRS`` (the qwen_edit omission is documented + currently INERT via
+    # ``qwen_edit_allowlist_gap()``; this family mirrors that recorded state rather than silently
+    # diverging from it, and ``qwen_image_conditions`` carries text embeddings and must NEVER join).
+    "qwen_image_latents": "qwen_image_latent_conditions",
+    "qwen_image_conditions": "qwen_image_text_conditions",
 }
 
 # Tier-2 baseline (D-7-LADDER / D-7-BASELINE): the OFFICIAL Lightricks IC-LoRA run through the ported
@@ -7254,6 +7261,405 @@ def qwen_edit_train(config_yaml: str) -> None:
     print(
         f"[qwen_edit_train] done — checkpoints committed to signe-trainer-checkpoints under "
         f"{config.output_dir}/ (commit-or-vanish: 'done' is the file on the Volume, not a log line)."
+    )
+
+
+
+
+@app.function(
+    # Same family image + memory request as the qwen_edit stages: same transformer, same VAE, same
+    # Qwen2.5-VL encoder checkpoint class. See qwen_edit_preprocess's decorator for the numbers.
+    gpu="A100-80GB",
+    image=qwen_gpu_image,
+    volumes={**WEIGHTS_MOUNT, **DATASET_MOUNT},
+    secrets=[huggingface_secret],
+    memory=(80 * 1024, 200 * 1024),
+    timeout=TWENTY_FOUR_HOURS,
+)
+def qwen_image_preprocess(
+    metadata_path: str,
+    output_dir: str,
+    cache_text_embeddings: bool,
+    text_embed_dim: int,
+    target_width: int,
+    target_height: int,
+    model_id: str,
+    vae_id: str,
+    text_encoder_id: str,
+    pipeline_root_id: str | None,
+) -> str:
+    """Stage 1 (qwen_image, family #5) — the base Qwen-Image T2I pre-encode. UNVALIDATED-ON-WEIGHTS.
+
+    ``qwen_edit_preprocess`` with the control machinery deleted and the TEXT side swapped for the
+    base pipeline's: a plain TOKENIZER (no processor, no images), the base template at drop_idx 34
+    (runtime-ASSERTED against the live tokenizer — ``assert_qwen_image_template_parity``), and an
+    encoder call that passes NO vision inputs. Ten REQUIRED kwargs, no defaults — a threading gap
+    is a TypeError at dispatch, before a container is allocated.
+
+    Body: (0) require-backend -> (1) arch gate, release=True -> PHASE A: tokenizer + encoder,
+    template parity, per-sample text payloads + the EMPTY-caption payload -> free -> PHASE B: VAE,
+    target latents -> census -> commit.
+    """
+    _qwen_edit_require_backend(
+        "signet_trainer.models.qwen_edit_loader",
+        "signet_trainer.prep.qwen_image_encode",
+        "signet_trainer.prep.qwen_edit_encode",  # the ARCH-SHARED VAE/image path is reused from it
+    )
+    _qwen_edit_cold_path_probe("qwen_image_preprocess")
+
+    import gc  # noqa: PLC0415
+    from pathlib import Path  # noqa: PLC0415
+
+    import torch  # noqa: PLC0415
+
+    from signet_trainer.models.qwen_edit_loader import (  # noqa: PLC0415
+        load_qwen_edit_text_encoder,
+        load_qwen_edit_vae,
+        quantize_qwen_edit,
+    )
+    from signet_trainer.prep.qwen_edit_encode import (  # noqa: PLC0415 — ARCH-SHARED image/VAE path
+        encode_qwen_edit_target_latents,
+        free_qwen_edit_text_encoder,
+        prepare_qwen_edit_image,
+        qwen_edit_vae_latent_stats,
+    )
+    from signet_trainer.prep.qwen_image_encode import (  # noqa: PLC0415
+        QWEN_IMAGE_EMPTY_CAPTION_FILENAME,
+        assert_qwen_image_cache_complete,
+        assert_qwen_image_template_parity,
+        encode_qwen_image_text_conditions,
+        qwen_image_text_cache_is_current,
+        qwen_image_text_cache_key,
+        write_qwen_image_precomputed,
+    )
+
+    # ── (1) THE ARCH GATE — same transformer as Edit (METHOD §1), so the SHARED gate applies; it
+    # releases the transformer before the text encoder loads. Its printed line is family-#3-branded
+    # (cosmetic; the numbers it proves — 60 blocks, 3072 hidden, 840 targets — are this family's
+    # numbers too, measured on base Qwen-Image by the Bruno prime).
+    gate_line, _gated = run_qwen_edit_arch_gate(
+        str(WEIGHTS_DIR / model_id),
+        device="cuda",
+        config_source=str(WEIGHTS_DIR / pipeline_root_id) if pipeline_root_id else None,
+        text_embed_dim=text_embed_dim,
+        release=True,
+    )
+    print(f"[qwen_image_preprocess] arch gate passed -> {gate_line}")
+
+    rows = _h3_manifest_rows(metadata_path)
+    data_root = Path(metadata_path).parent
+    output_root = Path(output_dir)
+    print(
+        f"[qwen_image_preprocess] {len(rows)} sample(s); target {target_width}x{target_height}; "
+        f"NO control block (T2I). Text side is the BASE pipeline's: plain tokenizer, no vision "
+        f"inputs, drop_idx asserted on the live tokenizer below."
+    )
+
+    # ── PHASE A — text conditions, TEXT-ONLY. Tokenizer from the pipeline root's ``tokenizer/``
+    # partition (a base Qwen-Image snapshot's layout; the qwen_edit processor-vs-text_encoder
+    # measured-failure doctrine applies with ``tokenizer`` in the processor's role).
+    if not pipeline_root_id:
+        raise RuntimeError(
+            "[qwen_image_preprocess] model.pipeline_root_id is unset. The tokenizer is a "
+            "pipeline-root component (<root>/tokenizer/) and cannot be composed from "
+            "model.text_encoder_id. Add e.g. `pipeline_root_id: qwen-image` to the model block."
+        )
+    from transformers import AutoTokenizer  # noqa: PLC0415 — container-only import tier
+
+    tokenizer = AutoTokenizer.from_pretrained(str(WEIGHTS_DIR / pipeline_root_id / "tokenizer"))
+    print(assert_qwen_image_template_parity(tokenizer))
+    text_encoder = load_qwen_edit_text_encoder(str(WEIGHTS_DIR / text_encoder_id), device="cuda")
+    # ⛔ NO vision assert here — the deliberate inversion of the qwen_edit stage: base Qwen-Image's
+    # text path never feeds the tower (ai-toolkit deletes it outright, qwen_image.py:152), so a
+    # vision requirement would abort every T2I run on a component this family never calls.
+    quantize_qwen_edit(text_encoder, what="the Qwen2.5-VL text encoder (text-only use)")
+
+    plans: list[dict] = []
+    for index, row in enumerate(rows):
+        media_path = str(row["media_path"])
+        plans.append(
+            {
+                "row": row,
+                "index": index,
+                "media_path": media_path,
+                "stem": Path(media_path).stem,
+                "rel": _qwen_edit_output_rel(media_path),
+                "caption": str(row.get("caption", "")),
+            }
+        )
+
+    text_written = 0
+    for plan in plans:
+        cache_key = qwen_image_text_cache_key(
+            caption=plan["caption"], text_encoder_id=text_encoder_id
+        )
+        if cache_text_embeddings:
+            existing = output_root / "qwen_image_conditions" / Path(plan["rel"]).with_suffix(".pt")
+            if existing.is_file():
+                try:
+                    payload = torch.load(existing, map_location="cpu", weights_only=True)
+                except Exception:  # noqa: BLE001 — an unreadable cache entry is a re-encode, not an abort
+                    payload = None
+                if payload is not None and qwen_image_text_cache_is_current(payload, cache_key):
+                    continue
+        text_payload = encode_qwen_image_text_conditions(
+            text_encoder, tokenizer, plan["caption"], cache_key=cache_key
+        )
+        write_qwen_image_precomputed(output_root, plan["rel"], text=text_payload)
+        text_written += 1
+    # THE EMPTY-CAPTION PAYLOAD — written every run (one cheap encode) at the output ROOT, outside
+    # the paired dirs. This is what makes qwen_image.caption_dropout_rate REAL on this family: the
+    # per-step swap has a cached operand, and QwenImageStrategy._text raises loudly if it is
+    # missing rather than training silently at rate 0 (the ai-toolkit failure mode).
+    empty_payload = encode_qwen_image_text_conditions(
+        text_encoder,
+        tokenizer,
+        "",
+        cache_key=qwen_image_text_cache_key(caption="", text_encoder_id=text_encoder_id),
+    )
+    output_root.mkdir(parents=True, exist_ok=True)
+    torch.save(empty_payload, output_root / QWEN_IMAGE_EMPTY_CAPTION_FILENAME)
+    print(
+        f"[qwen_image_preprocess] PHASE A done — wrote {text_written} of {len(plans)} "
+        f"qwen_image_conditions/ payload(s) ({len(plans) - text_written} already current) + the "
+        f"empty-caption payload ({QWEN_IMAGE_EMPTY_CAPTION_FILENAME})."
+    )
+
+    # ── two-phase VRAM discipline, verbatim from the qwen_edit stage ─────────────────────────────
+    free_qwen_edit_text_encoder(text_encoder, tokenizer)
+    del text_encoder, tokenizer
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+        print(
+            "[qwen_image_preprocess] freed the text encoder — cuda allocated="
+            f"{torch.cuda.memory_allocated() / 2**30:.2f} GiB. The VAE is loaded only now."
+        )
+
+    # ── PHASE B — target latents only (no control channel exists on this family) ─────────────────
+    vae = load_qwen_edit_vae(str(WEIGHTS_DIR / vae_id), device="cuda", dtype=torch.float32)
+    latents_mean, latents_std = qwen_edit_vae_latent_stats(vae)
+    target_area_px = int(target_width) * int(target_height)
+    for plan in plans:
+        target_prepared = prepare_qwen_edit_image(
+            _h3_open_reference_image(data_root / plan["media_path"]), target_area_px
+        )
+        target_payload = encode_qwen_edit_target_latents(
+            vae, target_prepared, latents_mean, latents_std, stem=plan["stem"]
+        )
+        write_qwen_image_precomputed(output_root, plan["rel"], target=target_payload)
+    print(f"[qwen_image_preprocess] PHASE B done — {len(plans)} target payload(s).")
+
+    census = assert_qwen_image_cache_complete(
+        output_root, [str(plan["rel"]) for plan in plans]
+    )
+    dataset_vol.commit()
+    summary = (
+        f"[qwen_image_preprocess] done — {census} committed to the dataset Volume under "
+        f"{output_dir} ('done' is the file on the Volume, not a log line)."
+    )
+    print(summary)
+    return summary
+
+
+@app.function(
+    gpu="A100-80GB",
+    image=qwen_gpu_image,
+    volumes={**WEIGHTS_MOUNT, **DATASET_MOUNT, **CHECKPOINTS_MOUNT},
+    secrets=[huggingface_secret, wandb_secret],
+    memory=(80 * 1024, 200 * 1024),
+    timeout=TWENTY_FOUR_HOURS,
+    # The same preemption contract as qwen_edit_train (in-dir resume + commit-per-save); 10 is
+    # Modal's server ceiling — see that decorator's comment for the measured numbers.
+    retries=modal.Retries(max_retries=10, initial_delay=60.0, backoff_coefficient=2.0),
+    single_use_containers=True,
+)
+def qwen_image_train(config_yaml: str) -> None:
+    """Stage 2 (qwen_image, family #5) — the gated base Qwen-Image T2I LoRA training run.
+
+    ⚠ UNVALIDATED-ON-WEIGHTS: no forward has run against live weights through this family's code.
+    The §7.4-style gate applies — the FIRST live run must confirm behaviour at ~step 250 before a
+    chain is built on this prime.
+
+    ``qwen_edit_train`` with the control machinery deleted: same cadence through
+    ``train_loop``'s seam, same one-load arch gate, same quantize-before-inject order; the
+    strategy takes no control kwargs, and when ``caption_dropout_rate > 0`` the empty-caption
+    payload the preprocess stage cached is loaded and handed to the strategy — which raises loudly
+    if it is missing rather than training silently at rate 0.
+    """
+    _qwen_edit_require_backend(
+        "signet_trainer.models.qwen_edit_loader",
+        "signet_trainer.train.qwen_image_step",
+        "signet_trainer.train.family_hooks",
+        "signet_trainer.conditioning.qwen_edit_packing",
+        "signet_trainer.prep.qwen_image_encode",  # the empty-caption filename constant
+    )
+    _qwen_edit_cold_path_probe("qwen_image_train")
+
+    import gc  # noqa: PLC0415
+    from pathlib import Path  # noqa: PLC0415
+
+    import torch  # noqa: PLC0415
+
+    from signet_trainer.conditioning.qwen_edit_packing import (  # noqa: PLC0415
+        qwen_edit_image_rows,
+    )
+    from signet_trainer.conditioning.qwen_image import (  # noqa: PLC0415
+        QWEN_IMAGE_DATA_SOURCES,
+        QwenImageStrategy,
+    )
+    from signet_trainer.config.load import load_config_from_text  # noqa: PLC0415
+    from signet_trainer.data.precomputed import PrecomputedDataset  # noqa: PLC0415
+    from signet_trainer.lora.peft import build_lora_config, inject_lora  # noqa: PLC0415
+    from signet_trainer.models.qwen_edit_loader import quantize_qwen_edit  # noqa: PLC0415
+    from signet_trainer.prep.qwen_image_encode import (  # noqa: PLC0415
+        QWEN_IMAGE_EMPTY_CAPTION_FILENAME,
+    )
+    from signet_trainer.train.checkpoint import CheckpointManager  # noqa: PLC0415
+    from signet_trainer.train.family_hooks import build_loop_hooks  # noqa: PLC0415
+    from signet_trainer.train.flow_match import FlowMatchingSchedule  # noqa: PLC0415
+    from signet_trainer.train.loop import (  # noqa: PLC0415
+        build_optimizer,
+        build_scheduler,
+        should_warm_start,
+        train_loop,
+    )
+
+    config = load_config_from_text(config_yaml)
+    if config.model.family != "qwen_image":
+        raise RuntimeError(
+            f"[qwen_image_train] model.family is {config.model.family!r}, not 'qwen_image'. This "
+            "stage injects the 14-leaf path-regex adapter over the dual-stream MMDiT; a config for "
+            "any other family here would only surface at build_optimizer's 'No trainable "
+            "parameters found' — after the metered A100 is billing."
+        )
+
+    device = "cuda"
+    torch_dtype = torch.bfloat16 if config.training.mixed_precision == "bf16" else torch.float32
+
+    data_sources = {
+        name: _PRECOMPUTED_SOURCE_OUTPUT_KEYS[name] for name in QWEN_IMAGE_DATA_SOURCES
+    }
+    dataset = PrecomputedDataset(
+        config.data.preprocessed_data_root,
+        data_sources=data_sources,
+        strict=config.data.strict_precomputed_pairing,
+    )
+    print(
+        f"[qwen_image_train] dataset: {len(dataset)} sample(s) from "
+        f"{config.data.preprocessed_data_root} over {sorted(data_sources)}."
+    )
+
+    gate_line, transformer = run_qwen_edit_arch_gate(
+        str(WEIGHTS_DIR / config.model.model_id),
+        device=device,
+        dtype=torch_dtype,
+        config_source=(
+            str(WEIGHTS_DIR / config.model.pipeline_root_id)
+            if config.model.pipeline_root_id
+            else None
+        ),
+        text_embed_dim=config.qwen_image.text_embed_dim,
+    )
+    print(f"[qwen_image_train] {gate_line}")
+    if transformer is None:
+        raise RuntimeError(
+            "[qwen_image_train] the arch gate returned no model — this stage must train the very "
+            "transformer the gate just proved."
+        )
+
+    quantize_qwen_edit(transformer, what="the base Qwen-Image transformer")
+
+    gc.collect()
+    lora_config = build_lora_config(
+        rank=config.lora.rank,
+        alpha=config.lora.alpha,
+        dropout=config.lora.dropout,
+        targets=config.resolved_lora_targets(),
+    )
+    model = inject_lora(
+        transformer, lora_config, gradient_checkpointing=config.training.gradient_checkpointing
+    )
+    del transformer
+    gc.collect()
+    trainable = [p for p in model.parameters() if p.requires_grad]
+    print(
+        f"[qwen_image_train] injected the qwen_image adapter — {len(trainable)} trainable "
+        f"tensor(s), {sum(p.numel() for p in trainable)} params, rank={config.lora.rank} "
+        f"alpha={config.lora.alpha} (PEFT scale {config.lora.alpha / config.lora.rank:.1f}; NO "
+        f"chain lock on the prime family — the lock belongs to the chain that consumes it)."
+    )
+
+    # The empty-caption payload — loaded ONLY when dropout can fire, handed to the strategy which
+    # refuses a firing draw without it (never zeroes, never silently rate-0).
+    empty_text_conditions = None
+    if config.qwen_image.caption_dropout_rate > 0.0:
+        empty_path = Path(config.data.preprocessed_data_root) / QWEN_IMAGE_EMPTY_CAPTION_FILENAME
+        if not empty_path.is_file():
+            raise RuntimeError(
+                f"[qwen_image_train] qwen_image.caption_dropout_rate="
+                f"{config.qwen_image.caption_dropout_rate} but the empty-caption payload is "
+                f"missing at {empty_path}. The preprocess stage writes it on every run — re-run "
+                f"--mode preprocess (a stale pre-family cache predates the payload). Refusing to "
+                f"train a dropout the strategy would refuse per-step anyway."
+            )
+        empty_text_conditions = torch.load(empty_path, map_location="cpu", weights_only=True)
+        print(f"[qwen_image_train] empty-caption payload loaded from {empty_path}.")
+
+    strategy = QwenImageStrategy(
+        caption_dropout_rate=config.qwen_image.caption_dropout_rate,
+        pack_fn=qwen_edit_image_rows,
+        empty_text_conditions=empty_text_conditions,
+        max_packed_rows=config.qwen_image.max_packed_rows,
+        device=device,
+        dtype=torch_dtype,
+    )
+    hooks = build_loop_hooks(
+        "qwen_image",
+        strategy=strategy,
+        seed=config.training.seed,
+        timestep_weighting=config.qwen_image.timestep_weighting,
+    )
+    print(
+        f"[qwen_image_train] timestep_weighting={config.qwen_image.timestep_weighting} "
+        f"({'the locked bsmntw bell curve' if config.qwen_image.timestep_weighting else 'UNWEIGHTED ABLATION — departs from the recipe'})."
+    )
+
+    ckpt_manager = CheckpointManager(
+        CHECKPOINTS_DIR / config.output_dir, keep_n=config.training.keep_checkpoints
+    )
+    if should_warm_start(ckpt_manager.find_latest() is not None, config.training.init_adapter_path):
+        from signet_trainer.lora.peft import load_adapter_into  # noqa: PLC0415
+
+        init_dir = CHECKPOINTS_DIR / config.training.init_adapter_path
+        load_adapter_into(model, init_dir)
+        print(
+            f"[qwen_image_train][warm-start] from {init_dir} (fresh optimizer, step 0) — the "
+            "config layer proved the target set BYTE-EQUAL to the family default."
+        )
+
+    optimizer = build_optimizer(model, config)
+    scheduler = build_scheduler(optimizer, config, total_steps=config.training.max_steps)
+    final_step = train_loop(
+        model,
+        dataset,
+        optimizer,
+        scheduler,
+        # Signature compatibility; DELIBERATELY UNUSED by the qwen step (the recorded divergence).
+        FlowMatchingSchedule(uniform_prob=config.training.uniform_prob),
+        ckpt_manager,
+        config,
+        checkpoints_vol,
+        step_fn=hooks.step_fn,
+        collate_fn=hooks.collate_fn,
+    )
+    print(f"[qwen_image_train] loop done — reached step {final_step}/{config.training.max_steps}.")
+
+    checkpoints_vol.commit()
+    print(
+        f"[qwen_image_train] done — checkpoints committed under {config.output_dir}/ "
+        f"(commit-or-vanish). ⚠ UNVALIDATED-ON-WEIGHTS gate: read the band at ~step 250 before "
+        f"building anything on this prime."
     )
 
 

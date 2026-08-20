@@ -44,6 +44,11 @@ from signet_trainer.conditioning.mask_ops import (
     latent_frame_token_span,
     per_token_sigma,
 )
+from signet_trainer.conditioning.qwen_image import QwenImageModelInputs
+from signet_trainer.conditioning.qwen_image_geometry import (
+    QwenImagePackedLayout,
+    qwen_image_packed_layout,
+)
 from signet_trainer.conditioning.qwen_edit import (
     QwenControlSlot,
     QwenEditModelInputs,
@@ -615,6 +620,11 @@ _QWEN_EDIT_NOISED_TARGET = 1.0
 #: (``dataloader_mixins.py:979-985``), and ``resolve_control_slots`` records the stem on every slot
 #: — including blank fills — so the 1:1 correspondence stays checkable. A fixed literal keeps the
 #: gate deterministic; it names no real file and none is opened (D-12: no data, no weights, no VAE).
+#: The qwen_image (family #5) synthetic noised-target fill. Its own name rather than reusing
+#: the qwen_edit sentinel: there is no polarity to prove on a control-free stream, but a
+#: shared sentinel would invite exactly the cross-arm idiom-copying these constants fence off.
+_QWEN_IMAGE_NOISED_TARGET = 1.0
+
 _QWEN_EDIT_DRYRUN_STEM = "dryrun-0001"
 
 
@@ -1112,6 +1122,227 @@ def _qwen_edit_ok_banner(cfg: SignetConfig, budget: QwenEditDryrunBudget) -> str
     )
 
 
+
+
+@dataclass(frozen=True)
+class QwenImageDryrunBudget:
+    """What the qwen_image preflight priced — the T2I layout and the DECLARED row ceiling.
+
+    Same ceiling semantics as :class:`QwenEditDryrunBudget`: ``0`` == DISABLED (unmeasured), the
+    banner renders that state explicitly and prints no headroom number.
+    """
+
+    layout: QwenImagePackedLayout
+    ceiling_rows: int
+
+    @property
+    def ceiling_enabled(self) -> bool:
+        return self.ceiling_rows > 0
+
+    @property
+    def headroom_rows(self) -> int | None:
+        return self.ceiling_rows - self.layout.total if self.ceiling_enabled else None
+
+
+def _qwen_image_budget(cfg: SignetConfig) -> QwenImageDryrunBudget:
+    """Price the T2I layout. PRICING ONLY — no refusal. There is exactly ONE possible layout for a
+    given config (no control slots, nothing varies), so worst == nominal trivially."""
+    return QwenImageDryrunBudget(
+        layout=qwen_image_packed_layout(cfg.training_dims, cfg.qwen_image),
+        ceiling_rows=cfg.qwen_image.max_packed_rows,
+    )
+
+
+def assert_qwen_image_row_budget(cfg: SignetConfig) -> QwenImageDryrunBudget:
+    """Preflight guard, opt-in like qwen_edit's: refuses only against a DECLARED (measured)
+    ceiling; with ``qwen_image.max_packed_rows == 0`` the layout is reported and nothing refused."""
+    budget = _qwen_image_budget(cfg)
+    if budget.ceiling_enabled:
+        validate_qwen_edit_row_budget(
+            budget.layout.total,
+            budget.ceiling_rows,
+            label="T2I (no control block)",
+        )
+    return budget
+
+
+def build_qwen_image_dryrun_inputs(
+    cfg: SignetConfig, budget: QwenImageDryrunBudget | None = None
+) -> QwenImageModelInputs:
+    """Build the synthetic qwen_image batch as the strategy's own ``QwenImageModelInputs``.
+
+    The qwen_edit builder with the control machinery deleted: one image block, every image row a
+    noised TARGET row, loss over the whole stream. CPU-only at the REAL row counts and feature
+    widths (D-12).
+    """
+    budget = _qwen_image_budget(cfg) if budget is None else budget
+    layout = budget.layout
+    width, height, _frames = cfg.training_dims
+
+    latent = torch.full((1, layout.n_image_stream, QWEN_EDIT_PATCH_DIM), _QWEN_IMAGE_NOISED_TARGET)
+    sampled_sigma = _SAMPLED_SIGMA
+    # Every image row is a target row at the sampled sigma — there is no clean conditioning block.
+    timesteps = torch.full((1, layout.n_image_stream), sampled_sigma)
+    # THE WHOLE-STREAM MASK: all True. The inverse-of-the-inverse — no suffix to exclude.
+    video_loss_mask = torch.ones(1, layout.n_image_stream, dtype=torch.bool)
+    # No coordinate tensor (img_shapes/txt_seq_lens carry position) — EMPTY, same as qwen_edit.
+    positions = torch.zeros(0)
+
+    text_embeds = torch.zeros(1, layout.n_text, cfg.qwen_image.text_embed_dim)
+    context_mask = torch.ones(1, layout.n_text, dtype=torch.int64)  # INT 0/1, never -inf float
+
+    target_lat_h, target_lat_w = qwen_edit_latent_size(width, height)
+    img_shapes = (
+        (QWEN_EDIT_FRAMES, target_lat_h // QWEN_EDIT_PATCH, target_lat_w // QWEN_EDIT_PATCH),
+    )
+
+    video = Modality(
+        latent=latent,
+        sigma=torch.tensor([sampled_sigma]),
+        timesteps=timesteps,
+        positions=positions,
+        context=text_embeds,
+        context_mask=context_mask,
+    )
+    return QwenImageModelInputs(
+        video=video,
+        audio=None,
+        # FULL-LENGTH velocity target — on this family the image stream IS the target.
+        video_targets=torch.randn(1, layout.n_target_image, QWEN_EDIT_PATCH_DIM),
+        audio_targets=None,
+        video_loss_mask=video_loss_mask,
+        audio_loss_mask=None,
+        ref_seq_len=None,  # neither a prefix nor a suffix exists on this family
+        target_seq_len=layout.n_target_image,
+        img_shapes=img_shapes,
+        txt_seq_lens=(int(context_mask.sum()),),
+        caption_dropped=False,
+    )
+
+
+def _assert_qwen_image_contract(cfg: SignetConfig, mi: ModelInputs) -> None:
+    """THE CPU proof for the qwen_image arm. The qwen_edit assert with the control clauses gone:
+
+    (a) the loss mask is ALL TRUE over the whole image stream — nothing is excluded;
+    (c) ``video_targets`` is the FULL stream length;
+    (d) ``ref_seq_len`` is ``None``;
+    (e) the geometry is QWEN's, not LTX's (``compute_seq_len`` under-counts by exactly 4x);
+    (f) the unpacked VAE latent and the packed rows agree by element count;
+    (g) ``img_shapes`` is ONE block multiplying out to exactly the rows built;
+    (h) the text mask is INT 0/1 and ``txt_seq_lens`` is its SUM;
+    (i) ``positions`` is EMPTY.
+    """
+    budget = _qwen_image_budget(cfg)
+    rebuilt = build_qwen_image_dryrun_inputs(cfg, budget)
+    layout = budget.layout
+    width, height, frames = cfg.training_dims
+
+    assert isinstance(mi, QwenImageModelInputs), (
+        f"the qwen_image arm must return QwenImageModelInputs (got {type(mi).__name__}): "
+        f"target_seq_len / img_shapes / txt_seq_lens ARE the wire format."
+    )
+    assert torch.equal(mi.video.latent, rebuilt.video.latent), (
+        "video.latent does not match the deterministic rebuild"
+    )
+    assert torch.equal(mi.video_loss_mask, rebuilt.video_loss_mask), (
+        "video_loss_mask does not match the deterministic rebuild"
+    )
+    assert frames == QWEN_EDIT_FRAMES, (
+        f"qwen_image training_dims F is {frames}, must be EXACTLY {QWEN_EDIT_FRAMES} — enforced "
+        f"upstream by config/validators.validate_qwen_image_frames."
+    )
+    assert mi.target_seq_len == layout.n_target_image == qwen_edit_rows_of(width, height), (
+        f"target_seq_len {mi.target_seq_len} != priced target rows {layout.n_target_image}"
+    )
+
+    # (a) the WHOLE-STREAM loss mask
+    assert tuple(mi.video_loss_mask.shape) == (1, layout.n_image_stream), (
+        f"video_loss_mask shape {tuple(mi.video_loss_mask.shape)} != (1, {layout.n_image_stream})"
+    )
+    assert bool(mi.video_loss_mask.all()), (
+        "every image row must be IN the loss on this family — there is no conditioning block to "
+        "exclude, and a partial mask means a qwen_edit prefix/suffix idiom leaked into the T2I arm."
+    )
+    assert torch.all(mi.video.timesteps == _SAMPLED_SIGMA), (
+        "every row carries the sampled sigma — there are no clean conditioning rows on T2I."
+    )
+
+    # (c) FULL-LENGTH targets
+    assert tuple(mi.video_targets.shape) == (1, mi.target_seq_len, QWEN_EDIT_PATCH_DIM), (
+        f"video_targets shape {tuple(mi.video_targets.shape)} != (1, {mi.target_seq_len}, "
+        f"{QWEN_EDIT_PATCH_DIM})"
+    )
+
+    # (d) ref_seq_len stays None
+    assert mi.ref_seq_len is None, (
+        f"ref_seq_len is {mi.ref_seq_len}, must be None on qwen_image: this family has neither a "
+        f"reference prefix nor a control suffix, and any [:, ref_seq_len:] consumer would be "
+        f"wrong twice over."
+    )
+
+    # (e) QWEN geometry, not LTX
+    ltx_rows = compute_seq_len(width, height, frames)
+    assert mi.target_seq_len != ltx_rows, (
+        f"qwen_image target rows ({mi.target_seq_len}) must NOT equal compute_seq_len "
+        f"({ltx_rows}): LTX divides by 32, Qwen packs 16 pixels per row edge — equality means the "
+        f"LTX helper leaked in, a silently-4x-wrong sequence length."
+    )
+
+    # (f) pack identity by element count
+    target_latent = torch.zeros(1, *qwen_edit_vae_latent_shape(width, height))
+    assert target_latent.numel() == mi.target_seq_len * QWEN_EDIT_PATCH_DIM, (
+        f"pack identity violated: unpacked latent {target_latent.numel()} elements vs "
+        f"{mi.target_seq_len} rows x {QWEN_EDIT_PATCH_DIM}."
+    )
+
+    # (g) img_shapes: ONE block, multiplying out exactly
+    assert len(mi.img_shapes) == 1, (
+        f"img_shapes has {len(mi.img_shapes)} entries — a T2I sample is exactly one image block; "
+        f"more means a control-slot idiom leaked in."
+    )
+    f, h2, w2 = mi.img_shapes[0]
+    assert int(f) * int(h2) * int(w2) == mi.target_seq_len == layout.n_image_stream, (
+        f"img_shapes[0] {mi.img_shapes[0]} multiplies to {int(f) * int(h2) * int(w2)} rows != "
+        f"target_seq_len {mi.target_seq_len}"
+    )
+
+    # (h) the INT text mask and its SUM
+    assert mi.video.context_mask is not None and mi.video.context_mask.dtype == torch.int64, (
+        "qwen_image must carry an INT 0/1 text mask — txt_seq_lens is its SUM and an additive "
+        "-inf float mask sums to -inf (same trap as qwen_edit, clause h)."
+    )
+    assert tuple(mi.video.context.shape) == (1, layout.n_text, cfg.qwen_image.text_embed_dim)
+    assert list(mi.txt_seq_lens) == [int(mi.video.context_mask.sum())]
+
+    # (i) no coordinate tensor
+    assert mi.video.positions.numel() == 0, (
+        "video.positions must be EMPTY — Qwen carries no coordinate tensor; img_shapes / "
+        "txt_seq_lens are the positional specification."
+    )
+
+    assert layout.total == layout.n_image_stream + layout.n_text, (
+        f"layout total {layout.total} != image stream {layout.n_image_stream} + text "
+        f"{layout.n_text}"
+    )
+
+
+def _qwen_image_ok_banner(cfg: SignetConfig, budget: QwenImageDryrunBudget) -> str:
+    """The qwen_image OK line — same DISABLED-ceiling honesty rule as the qwen_edit banner."""
+    width, height, frames = cfg.training_dims
+    lat_h, lat_w = qwen_edit_latent_size(width, height)
+    if budget.ceiling_enabled:
+        ceiling = f"ceiling={budget.ceiling_rows} (headroom {budget.headroom_rows} rows)"
+    else:
+        ceiling = "ceiling=DISABLED (unmeasured — qwen_image.max_packed_rows is 0, nothing refused)"
+    return (
+        f"[signet-dryrun] OK — qwen_image config valid, synthetic T2I batch built on CPU: "
+        f"family={cfg.model.family}, {width}x{height} pixels x {frames} frame -> "
+        f"{lat_w}x{lat_h} latent, {budget.layout.describe()}, rank/alpha "
+        f"{cfg.lora.rank}/{cfg.lora.alpha} (no chain lock on the prime family), "
+        f"{ceiling}. Zero GPU, zero Modal spend."
+    )
+
+
 def _inpaint_dryrun_mask(lat_f: int, lat_h: int, lat_w: int) -> torch.Tensor:
     """Deterministic ASYMMETRIC ``[F_lat, H_lat, W_lat]`` KEEP mask for the inpaint dry-run.
 
@@ -1401,6 +1632,8 @@ def build_dryrun_inputs(cfg: SignetConfig) -> ModelInputs:
         return _build_h3_dryrun_inputs(cfg)
     if cfg.model.family == "qwen_edit":
         return build_qwen_edit_dryrun_inputs(cfg)
+    if cfg.model.family == "qwen_image":
+        return build_qwen_image_dryrun_inputs(cfg)
     if cfg.model.family == "wan":
         return assert_wan_dryrun_geometry(cfg)
 
@@ -1640,6 +1873,11 @@ def _assert_contract(cfg: SignetConfig, mi: ModelInputs) -> None:
     # (4x too small) integer for an image geometry rather than raising.
     if cfg.model.family == "qwen_edit":
         _assert_qwen_edit_contract(cfg, mi)
+        return
+    # qwen_image (family #5): the same non-LTX geometry with the control machinery gone — the LTX
+    # asserts below would under-count it 4x with a plausible integer, same as qwen_edit.
+    if cfg.model.family == "qwen_image":
+        _assert_qwen_image_contract(cfg, mi)
         return
 
     width, height, frames = cfg.training_dims
@@ -2126,6 +2364,7 @@ def run_dryrun(cfg: SignetConfig, mode: str | None = None) -> int:
     """
     h3_budget: H3DryrunBudget | None = None
     qwen_edit_budget: QwenEditDryrunBudget | None = None
+    qwen_image_budget: QwenImageDryrunBudget | None = None
     wan_manifest: WanDryrunManifest | None = None
     worst_bucket: _BucketPrice | None = None
     try:
@@ -2134,6 +2373,8 @@ def run_dryrun(cfg: SignetConfig, mode: str | None = None) -> int:
             h3_budget = assert_h3_seq_len_budget(cfg)
         elif cfg.model.family == "qwen_edit":
             qwen_edit_budget = assert_qwen_edit_row_budget(cfg)
+        elif cfg.model.family == "qwen_image":
+            qwen_image_budget = assert_qwen_image_row_budget(cfg)
         elif cfg.model.family == "wan":
             wan_manifest = assert_wan_dryrun_manifest(cfg)
         # ⛔ The wan arm SKIPS both lines below, and that is the whole point of it being a manifest
@@ -2145,7 +2386,7 @@ def run_dryrun(cfg: SignetConfig, mode: str | None = None) -> int:
         if wan_manifest is None:
             mi = build_dryrun_inputs(cfg)
             _assert_contract(cfg, mi)
-            if cfg.model.family not in ("h3", "qwen_edit"):
+            if cfg.model.family not in ("h3", "qwen_edit", "qwen_image"):
                 worst_bucket = _price_resolution_buckets(cfg)
     except AssertionError as exc:
         print(f"[signet-dryrun] dry-run contract assertion FAILED: {exc}", file=sys.stderr)
@@ -2160,6 +2401,10 @@ def run_dryrun(cfg: SignetConfig, mode: str | None = None) -> int:
 
     if qwen_edit_budget is not None:
         print(_qwen_edit_ok_banner(cfg, qwen_edit_budget))
+        return 0
+
+    if qwen_image_budget is not None:
+        print(_qwen_image_ok_banner(cfg, qwen_image_budget))
         return 0
 
     if wan_manifest is not None:

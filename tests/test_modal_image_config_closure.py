@@ -300,7 +300,7 @@ def test_the_real_config_loading_stages_are_all_still_detected() -> None:
         "gpu_image": ["fuse", "sample", "train"],
         "h3_gpu_image": ["h3_sample", "h3_train"],
         "ltx25_gpu_image": ["ltx25_train"],
-        "qwen_gpu_image": ["qwen_edit_sample", "qwen_edit_train"],
+        "qwen_gpu_image": ["qwen_edit_sample", "qwen_edit_train", "qwen_image_train"],
     }, detected
 
 
