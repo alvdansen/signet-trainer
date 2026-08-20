@@ -59,6 +59,7 @@ from signet_trainer.config.validators import (
     max_packed_rows_for_budget,
     normalize_h3_modal_gpu,
     qwen_edit_packed_layout,
+    qwen_image_packed_layout,
     resolve_canvas_size,
     validate_a2v_lora_targets,
     validate_batch_size,
@@ -79,6 +80,8 @@ from signet_trainer.config.validators import (
     validate_qwen_edit_rank_alpha_lock,
     validate_qwen_edit_resolution_buckets,
     validate_qwen_edit_row_budget,
+    validate_qwen_image_frames,
+    validate_qwen_image_resolution_buckets,
     validate_resolution_buckets,
     validate_training_dims,
     validate_volume_relative_path,
@@ -128,7 +131,7 @@ _FAMILY_ONLY_MODEL_IDS: dict[str, frozenset[str]] = {
     # name it — and until now setting it failed at config load with "that ID is only read under
     # family {'h3','qwen_edit'} and would be silently ignored here", which was correct only while
     # the field had no consumer here.
-    "vae_id": frozenset({"h3", "qwen_edit", "wan"}),
+    "vae_id": frozenset({"h3", "qwen_edit", "qwen_image", "wan"}),
     "audio_vae_id": frozenset({"h3"}),
     # The second text-side encoder, and the reason it is fenced rather than free: no other family
     # reads --clip, and an unfenced knob is one a config can set while nothing consumes it.
@@ -138,7 +141,7 @@ _FAMILY_ONLY_MODEL_IDS: dict[str, frozenset[str]] = {
     # component — a Qwen-Image-Edit-2511 snapshot puts preprocessor_config.json in `processor/`,
     # NOT in `text_encoder/` — so composing its path from text_encoder_id raises
     # "Can't load image processor for .../text_encoder". Measured on a live A100 run.
-    "pipeline_root_id": frozenset({"h3", "qwen_edit"}),
+    "pipeline_root_id": frozenset({"h3", "qwen_edit", "qwen_image"}),
 }
 
 
@@ -423,7 +426,7 @@ class ModelConfig(_Base):
     # its caching, encoding and training loop, and signet owns the manifest that produced its
     # dataset TOML plus the gate and the ledger. It is a family rather than a seventh ``--mode`` for
     # the same reason h3 and qwen_edit were — six dispatches, one gate, one ledger.
-    family: Literal["ltx", "h3", "qwen_edit", "wan"] = Field(
+    family: Literal["ltx", "h3", "qwen_edit", "qwen_image", "wan"] = Field(
         default="ltx",
         description="Model FAMILY discriminator ('ltx' | 'h3' | 'qwen_edit' | 'wan'). Selects the "
         "LoRA target form (LTX suffix list vs the H3 path regex vs the Qwen 14-leaf path regex) "
@@ -1404,6 +1407,76 @@ class QwenEditConfig(_Base):
 # --------------------------------------------------------------------------------------------------
 # signet-owned blocks (layered above the embedded LTX data).
 # --------------------------------------------------------------------------------------------------
+
+
+class QwenImageConfig(_Base):
+    """Family #5 (base Qwen-Image T2I) recipe block. UNVALIDATED-ON-WEIGHTS family — see
+    ``conditioning/qwen_image.py``.
+
+    The ``QwenEditConfig`` doctrine unchanged: every field defaulted so every other family's config
+    loads byte-identically; only meaningful under ``model.family == 'qwen_image'``; the REVERSE
+    guard in ``_cross_field_checks`` rejects a non-default value under any other family.
+
+    What is DELIBERATELY absent, because absence is the design:
+
+    * **No control fields** — this family has no conditioning mechanism at all. img2img and
+      multi-image in-context are ``qwen_edit`` (1..3 control slots); T2I is this block.
+    * **No ``rank_alpha_lock``** — qwen_image is the PRIME stage of the chained-edit method, and
+      the prime varies rank by purpose (METHOD §3.1). The lock is a property of a CHAIN and is
+      declared where the chain runs (``qwen_edit.rank_alpha_lock``).
+    * **No render fields** — the sample/render arm is deferred; ``mode: sample`` is fenced at the
+      entrypoint. Band reading happens through the proven local diffusers path meanwhile.
+    """
+
+    prompt_tokens_estimate: int = Field(
+        default=256,
+        ge=1,
+        description="Token budget the packed-row layout assumes for the caption. An ESTIMATE used "
+        "ONLY for layout/budget arithmetic — never the real tokenization. Mirrors "
+        "QwenEditConfig.prompt_tokens_estimate.",
+    )
+    text_embed_dim: int = Field(
+        default=3584,
+        ge=1,
+        description="[UNVERIFIED] Width of a Qwen2.5-VL text embedding, used ONLY as a synthetic "
+        "shape in the zero-GPU dry-run — same encoder, same caveat, same correction duty as "
+        "QwenEditConfig.text_embed_dim: the weight-loading pass MUST assert it against the real "
+        "txt_in and correct it here if it differs.",
+    )
+    max_packed_rows: int = Field(
+        default=0,
+        ge=0,
+        description="Packed-row ceiling for the refusal check. 0 = ceiling DISABLED — the honest "
+        "default: no MiB-per-row figure has been MEASURED for base Qwen-Image on any card in this "
+        "program (QwenEditConfig.max_packed_rows states the same for Edit). The layout is still "
+        "computed and printed; nothing is refused until someone measures the real OOM boundary "
+        "and sets the integer.",
+    )
+    caption_dropout_rate: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=1.0,
+        description="P(swap this sample's caption for the encoded EMPTY caption for one step) — "
+        "unconditional-branch regularization, the linnea-precedent knob (house method: the only "
+        "character run in the evidence base used 0.25). DIVERGES from qwen_edit, where a "
+        "non-zero rate is REFUSED outright: on THIS family the preprocess arm caches the encoded "
+        "empty caption alongside the real ones, so the per-step swap has a real cached operand — "
+        "and QwenImageStrategy._text raises loudly if it is absent rather than training silently "
+        "at rate 0 (the ai-toolkit failure mode the qwen_edit refusal exists to kill).",
+    )
+    cache_text_embeddings: bool = Field(
+        default=True,
+        description="Pre-compute and cache the text embeddings. Same NARROWER-THAN-ITS-NAME "
+        "caveat as QwenEditConfig.cache_text_embeddings: its only runtime consumer is the "
+        "re-encode SKIP in the preprocess arm; training always reads the precomputed conditions.",
+    )
+    timestep_weighting: bool = Field(
+        default=True,
+        description="TRUE (the default) = the locked recipe: the loss is weighted by the bsmntw "
+        "bell curve ai-toolkit actually trains under (the Bruno prime trained under exactly "
+        "this). FALSE is the unweighted-loss ABLATION, pinning the weight at 1.0 — stated in a "
+        "config rather than achieved by deleting a line.",
+    )
 
 
 class TrainingConfig(_Base):
@@ -2682,6 +2755,10 @@ class SignetConfig(_Base):
     # config loads byte-identically. Only meaningful when model.family == 'qwen_edit'; the REVERSE
     # guard in _cross_field_checks rejects a non-default value under any other family.
     qwen_edit: QwenEditConfig = Field(default_factory=QwenEditConfig)
+    # Base Qwen-Image T2I family block (family #5) — every field defaulted, so every other
+    # family's config loads byte-identically. Only meaningful when model.family ==
+    # 'qwen_image'; the REVERSE guard in _cross_field_checks rejects it elsewhere.
+    qwen_image: QwenImageConfig = Field(default_factory=QwenImageConfig)
     # LTX-2.5 Stage 1 block (issue #53) — every field defaulted, so every ltx_generation == "2.3"
     # config loads byte-identically. Only meaningful when model.ltx_generation == "2.5"; the
     # REVERSE guard in _cross_field_checks rejects a non-default value under any other generation
@@ -2775,7 +2852,9 @@ class SignetConfig(_Base):
             return explicit
         if self.model.family == "h3":
             return H3_LORA_TARGET_REGEX
-        if self.model.family == "qwen_edit":
+        if self.model.family in ("qwen_edit", "qwen_image"):
+            # SAME transformer, SAME 14 leaves (METHOD §1) — measured 840 modules / 1680
+            # tensors on base Qwen-Image by the Bruno prime, this regex's own arithmetic.
             return QWEN_EDIT_LORA_TARGET_REGEX
         return list(LTX_DEFAULT_LORA_TARGETS)
 
@@ -2899,6 +2978,22 @@ class SignetConfig(_Base):
                     f"model.family == 'qwen_edit' (lean field-split — no silently-ignored config "
                     f"block). Remove them or set model.family: qwen_edit."
                 )
+        # Family #5 REVERSE guard — same bidirectional lean field-split, same
+        # PRISTINE-instance technique (T-10-05-T), same reason: no silently-ignored config block.
+        if self.model.family != "qwen_image":
+            pristine_qi = QwenImageConfig()
+            nondefault_qi = [
+                name
+                for name in QwenImageConfig.model_fields
+                if getattr(self.qwen_image, name) != getattr(pristine_qi, name)
+            ]
+            if nondefault_qi:
+                raise ValueError(
+                    f"qwen_image field(s) {nondefault_qi} set while model.family is "
+                    f"{self.model.family!r}: the qwen_image block is only valid when "
+                    f"model.family == 'qwen_image' (lean field-split — no silently-ignored "
+                    f"config block). Remove them or set model.family: qwen_image."
+                )
         # LTX-2.5 Stage 1 REVERSE guard #1 (issue #53) — same bidirectional lean-field-split shape
         # and the SAME pristine-instance technique as the h3/qwen_edit guards above (refutation
         # MUST-FIX: the field-DEFAULT comparison a first draft of this guard used would silently
@@ -3011,10 +3106,13 @@ class SignetConfig(_Base):
         # non-default value under that family would be silently ignored exactly like the
         # h3/qwen_edit block fields above, and dies here rather than training a run that believes it
         # set a knob that did nothing.
-        if self.model.family == "qwen_edit" and self.training.timestep_std != 1.0:
+        if (
+            self.model.family in ("qwen_edit", "qwen_image")
+            and self.training.timestep_std != 1.0
+        ):
             raise ValueError(
                 f"training.timestep_std is {self.training.timestep_std} (non-default) while "
-                "model.family is 'qwen_edit': that family's step path draws timesteps from "
+                f"model.family is {self.model.family!r}: that family's step path draws timesteps from "
                 "ai-toolkit's discrete uniform grid (train/qwen_edit_step.py), NOT from "
                 "FlowMatchingSchedule, so this value would be silently ignored. Remove it (leave at "
                 "1.0) or set a family whose step path consumes it ('h3' or the LTX default)."
@@ -3342,6 +3440,55 @@ class SignetConfig(_Base):
             layout = qwen_edit_packed_layout(self.training_dims, self.qwen_edit)
             if self.qwen_edit.max_packed_rows:
                 validate_qwen_edit_row_budget(layout.total, self.qwen_edit.max_packed_rows)
+        elif self.model.family == "qwen_image":
+            # Family #5 FAMILY-EXACT geometry — the identical subset relationship to the LTX
+            # pre-screens as qwen_edit's arm above, and the identical lone guard: an F of 9 rides
+            # LTX's law through the pre-screen and only this pin stops it.
+            validate_qwen_image_frames(self.training_dims[2])
+            validate_qwen_image_resolution_buckets(self.data.resolution_buckets)
+            # NO rank/alpha chain lock on this family — see QwenImageConfig's docstring. The prime
+            # varies rank by purpose; the lock belongs to the chain that consumes the prime.
+            # Coverage over the SAME fourteen dual-stream leaves (same transformer, METHOD §1).
+            validate_qwen_edit_lora_coverage(self.resolved_lora_targets())
+            # Chain INTERLOCK, unchanged in shape: a warm start must be shape-identical end to end.
+            if self.training.init_adapter_path is not None:
+                if self.lora.target_modules != QWEN_EDIT_LORA_TARGET_REGEX:
+                    raise ValueError(
+                        f"training.init_adapter_path is set "
+                        f"({self.training.init_adapter_path!r}) but lora.target_modules is not "
+                        f"the family default: a warm start must be SHAPE-IDENTICAL to the adapter "
+                        f"it resumes, and covering all fourteen leaves is not the same as "
+                        f"matching the module set (a superset warm-starts its extra modules from "
+                        f"nothing). Remove the lora.target_modules override, or drop "
+                        f"init_adapter_path."
+                    )
+            # T2I has NO conditioning mechanism AT ALL — stronger than qwen_edit's refusal (whose
+            # conditioning lives on its block): there is no qwen_image counterpart anywhere.
+            if self.conditioning.mode != "none":
+                raise ValueError(
+                    f"conditioning.mode is {self.conditioning.mode!r} while model.family is "
+                    f"'qwen_image': base Qwen-Image is TEXT-TO-IMAGE and has no conditioning "
+                    f"mechanism of any kind — no LTX reference-control modes, and no control "
+                    f"slots either (those are qwen_edit). Set conditioning.mode: none; if you "
+                    f"want image conditioning, you want model.family: qwen_edit."
+                )
+            # validation.frame_count defaults to 49 (an LTX clip length) — same trap, same fix.
+            if self.validation.frame_count != 1:
+                raise ValueError(
+                    f"validation.frame_count is {self.validation.frame_count} while model.family "
+                    f"is 'qwen_image': base Qwen-Image is an IMAGE model and renders exactly one "
+                    f"frame. The shared default is 49 (an LTX clip length), so this fires on a "
+                    f"config that merely OMITS the validation block. Set "
+                    f"validation.frame_count: 1."
+                )
+            # caption_dropout_rate is ALLOWED here — the deliberate divergence from qwen_edit's
+            # outright refusal, documented on the field: the preprocess arm caches the encoded
+            # EMPTY caption, so the swap has a real cached operand, and the strategy raises
+            # loudly if it is absent rather than training silently at rate 0.
+            # Price the packed sequence ALWAYS; refuse only against a MEASURED ceiling.
+            layout = qwen_image_packed_layout(self.training_dims, self.qwen_image)
+            if self.qwen_image.max_packed_rows:
+                validate_qwen_edit_row_budget(layout.total, self.qwen_image.max_packed_rows)
         elif self.model.family == "wan":
             # Family #4 (slice A) FAMILY-EXACT geometry. musubi's law, not LTX's — 16-pixel
             # bucketing and N*4+1 clip lengths. The pre-screen already accepted this triple under
@@ -3526,10 +3673,10 @@ class SignetConfig(_Base):
                     )
                 except RuntimeError as exc:
                     raise ValueError(str(exc)) from exc
-            elif self.model.family == "qwen_edit":
-                # frame_count is already forced to exactly 1 above (qwen_edit is an image model);
-                # the spatial rule is LTX's %32 verbatim — qwen_edit has no render-geometry law of
-                # its own beyond that.
+            elif self.model.family in ("qwen_edit", "qwen_image"):
+                # frame_count is already forced to exactly 1 above (both are image families);
+                # the spatial rule is LTX's %32 verbatim — neither family has a render-geometry
+                # law of its own beyond that.
                 validate_width(_render_triple[0])
                 validate_height(_render_triple[1])
             else:

@@ -1,0 +1,89 @@
+# Base Qwen-Image T2I prime — model family #5 (`qwen_image`). ⚠ UNVALIDATED-ON-WEIGHTS family:
+# no forward has run against live weights through signet's qwen_image path yet; the first live
+# run must confirm behaviour at ~step 250 (the §7.4-style gate) before a chain is built on it.
+#
+# Loads clean:
+#   PYTHONPATH=src python -m signet_trainer.dryrun configs/qwen_image.example.yaml
+#
+# WHAT THIS FAMILY IS: the PRIME stage of the chained-edit house method — a style/identity LoRA
+# on base Qwen/Qwen-Image from a normal UNPAIRED dataset (METHOD §1/§3.1). img2img and
+# multi-image-in-context belong to family #3 (`qwen_edit`, 1..3 control slots); this family has
+# NO conditioning mechanism at all.
+#
+# IMAGE family: F == 1 everywhere, same pin and same reason as qwen_edit (LTX's frame law admits
+# 1, so only the family-exact pin stops a `9` typo).
+training_dims: [1024, 1024, 1]
+
+data:
+  preprocessed_data_root: /dataset/.precomputed_qwen_image_r1
+  metadata_path: /dataset/qwen_image_r1/metadata.jsonl       # ABSOLUTE — the dataset Volume mounts at /dataset
+  num_dataloader_workers: 2
+  batch_size: 1
+  resolution_buckets:
+    - 1024x1024x1
+
+lora:
+  # NO chain lock on this family BY DESIGN (the lock is qwen_edit.rank_alpha_lock, a property of
+  # the CHAIN that consumes this prime). The prime varies rank by purpose — house doctrine:
+  # rank 16 likeness / 64+ style; the paper's linnea character arm primed at 42/42.
+  # rank == alpha keeps PEFT scale at 1.0, which is the only regime any house run has measured.
+  rank: 42
+  alpha: 42
+  dropout: 0.0
+  # target_modules DELIBERATELY OMITTED — omission selects the family default: the anchored
+  # 14-leaf path regex over `transformer_blocks.\d+.` (840 modules = 14 leaves x 60 blocks).
+  # SAME transformer as qwen_edit (METHOD §1); the Bruno prime measured exactly 840 modules /
+  # 1680 tensors on these weights, which is this regex's own arithmetic.
+
+training:
+  max_steps: 3000            # the Bruno-prime shape: 3000 steps/round on the A6000 reference run
+  learning_rate: 5.0e-5      # constant; house recipe, locked
+  weight_decay: 0.01
+  optimizer: adamw8bit
+  betas: [0.9, 0.999]
+  eps: 1.0e-8
+  max_grad_norm: 1.0
+  gradient_accumulation_steps: 1
+  scheduler: constant
+  warmup_steps: 0
+  checkpoint_every: 250      # save/sample matched at 250 — the checkpoint band IS the deliverable
+  mixed_precision: bf16
+  gradient_checkpointing: true
+  seed: 42
+
+model:
+  family: qwen_image
+  # Diffusers component DIRECTORIES under the weights Volume, not single files. The base
+  # repo lands via the SAME downloader as Edit — modal/fns.download_qwen_edit_weights
+  # documents `--repo-id Qwen/Qwen-Image` explicitly — at <WEIGHTS_DIR>/qwen-image/.
+  pipeline_root_id: qwen-image
+  model_id: qwen-image/transformer
+  text_encoder_id: qwen-image/text_encoder
+  vae_id: qwen-image/vae
+
+qwen_image:
+  # Base-model text encoding is TEXT-ONLY (ai-toolkit deletes the vision tower outright) with
+  # the base prompt template at drop_idx 34 — NOT Edit's VL template at START_IDX 64. That
+  # distinction lives in the preprocess arm; nothing here selects it.
+  prompt_tokens_estimate: 256
+  # The linnea-precedent regularizer, ALLOWED on this family (unlike qwen_edit) because the
+  # preprocess arm caches the encoded EMPTY caption alongside the real ones. 0.0 keeps the
+  # locked-recipe posture; the paper's character run used 0.25.
+  caption_dropout_rate: 0.0
+  max_packed_rows: 0         # ceiling DISABLED — unmeasured, and the banner must say so
+
+modal:
+  hourly_rate_usd: 1.64      # [ASSUMED] A100-80GB $/hr — modal/cost.py's own annotation
+  # ⚠ DECLARED, NOT MEASURED — no base-Qwen-Image steps/hour figure exists on an A100 in this
+  # program (the paper's ~1.9 s/it is an H100 number; the A6000 reference measured 3.68 s/it).
+  # At 3000 steps this declares ~3.1 h; the cost gate prices the worst-case retry ceiling
+  # (rate x est_hours x 1.5 margin x lives) and asks when it exceeds the caps.
+  est_hours: 3.1
+  cost_guardrail_usd: 50.0
+
+seed: 42
+
+validation:
+  # The shared default is 49 — an LTX clip length — and the qwen_image arm refuses it so a config
+  # that merely omits this block cannot request a 49-frame render from an image model.
+  frame_count: 1

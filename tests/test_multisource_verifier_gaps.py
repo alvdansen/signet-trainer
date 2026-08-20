@@ -246,9 +246,13 @@ def test_the_wan_family_tripwire_fired_and_was_answered() -> None:
     # again, in the test that asserts the family is now ACCEPTED.)
     with pytest.raises(ValidationError):
         ModelConfig(family="svd")
-    assert [ModelConfig(family=f).family for f in ("ltx", "h3", "qwen_edit", "wan")] == [
+    assert [
+        ModelConfig(family=f).family
+        for f in ("ltx", "h3", "qwen_edit", "qwen_image", "wan")
+    ] == [
         "ltx",
         "h3",
         "qwen_edit",
+        "qwen_image",
         "wan",
     ]

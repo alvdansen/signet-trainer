@@ -91,6 +91,9 @@ from signet_trainer.config.sources import (
 # ``qwen_edit_geometry`` is the same CONFINED tier as ``h3_geometry`` — stdlib + dataclasses only —
 # so this import adds ZERO new third-party roots to the ``config.validators`` closure (and therefore
 # to ``modal/app.py::download_image``'s).
+from signet_trainer.conditioning.qwen_image_geometry import (
+    qwen_image_packed_layout,
+)
 from signet_trainer.conditioning.qwen_edit_geometry import (
     QWEN_EDIT_BLOCK_COUNT,
     QWEN_EDIT_CANVAS_MULTIPLE,
@@ -175,6 +178,8 @@ __all__ = [
     "validate_qwen_edit_rank_alpha_lock",
     "validate_qwen_edit_lora_coverage",
     "validate_qwen_edit_row_budget",
+    "validate_qwen_image_frames",
+    "validate_qwen_image_resolution_buckets",
     # Re-exported qwen_edit geometry (defined in conditioning/qwen_edit_geometry.py, NOT here).
     "QWEN_EDIT_BLOCK_COUNT",
     "QWEN_EDIT_CANVAS_MULTIPLE",
@@ -187,6 +192,7 @@ __all__ = [
     "QWEN_EDIT_VAE_IMAGE_SIZE",
     "QwenEditPackedLayout",
     "qwen_edit_packed_layout",
+    "qwen_image_packed_layout",
     "qwen_edit_rows_of",
     "qwen_edit_vae_latent_shape",
 ]
@@ -1106,6 +1112,52 @@ def validate_qwen_edit_resolution_buckets(buckets: Sequence[str]) -> Sequence[st
     for i, bucket in enumerate(buckets):
         try:
             validate_qwen_edit_resolution_bucket(bucket)
+        except ValueError as exc:
+            raise ValueError(f"resolution_buckets[{i}]: {exc}") from None
+    return buckets
+
+
+def validate_qwen_image_frames(frames: int) -> int:
+    """Pin F to EXACTLY 1 for family #5 — base Qwen-Image is an IMAGE model.
+
+    Same pin, same reason as ``validate_qwen_edit_frames`` (the LTX pre-screen ALREADY admits 1,
+    so this family-exact pin is the only guard against a video frame count) — but a SEPARATE
+    function so the refusal names the family the operator actually configured. A shared validator
+    whose message says 'qwen_edit' under ``family: qwen_image`` sends the operator to the wrong
+    config block.
+    """
+    if frames != QWEN_EDIT_FRAMES:
+        raise ValueError(
+            f"invalid frame count {frames} for model.family 'qwen_image': base Qwen-Image is an "
+            f"IMAGE model and F must be EXACTLY {QWEN_EDIT_FRAMES}. LTX's frame law ALSO admits 1 "
+            f"((1 - 1) % {TIME_SCALE} == 0), so the shared pre-screen cannot catch this — this "
+            f"family-exact pin is the only guard standing. If you want video, you want a "
+            f"different family."
+        )
+    return frames
+
+
+def validate_qwen_image_resolution_buckets(buckets: Sequence[str]) -> Sequence[str]:
+    """Validate every ``WxHxF`` qwen_image bucket. Spatial rules REUSED verbatim (the %32 canvas
+    rule is arch-shared — same transformer, same VAE); the frame rule is the family-named pin."""
+    for i, bucket in enumerate(buckets):
+        parts = bucket.split("x")
+        if len(parts) != 3:
+            raise ValueError(
+                f"resolution_buckets[{i}]: invalid resolution bucket {bucket!r}: expected "
+                f"'WxHxF' — exactly three lowercase-'x'-separated integers (e.g. '1024x1024x1')."
+            )
+        try:
+            width, height, frames = (int(part) for part in parts)
+        except ValueError:
+            raise ValueError(
+                f"resolution_buckets[{i}]: invalid resolution bucket {bucket!r}: each of W, H, F "
+                f"must be an integer ('WxHxF', e.g. '1024x1024x1')."
+            ) from None
+        try:
+            validate_width(width)
+            validate_height(height)
+            validate_qwen_image_frames(frames)
         except ValueError as exc:
             raise ValueError(f"resolution_buckets[{i}]: {exc}") from None
     return buckets

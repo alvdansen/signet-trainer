@@ -49,7 +49,7 @@ from typing import Sequence
 #: The families whose training path is signet's own loop rather than an external runner. Kept here
 #: rather than re-derived from ``ModelConfig.family`` so the refusal in ``config/schema.py`` and the
 #: gap named by this module cannot drift apart: a fifth family is native unless it says otherwise.
-NATIVE_FAMILIES: tuple[str, ...] = ("ltx", "h3", "qwen_edit")
+NATIVE_FAMILIES: tuple[str, ...] = ("ltx", "h3", "qwen_edit", "qwen_image")
 
 
 def build_native_source_datasets(
