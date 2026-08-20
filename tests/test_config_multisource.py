@@ -184,9 +184,32 @@ def test_an_ltx_config_that_never_mentions_the_new_fields_is_untouched() -> None
     )
 
 
-def test_build_native_source_datasets_names_what_lands_it() -> None:
-    with pytest.raises(NotImplementedError, match="weighted sampler|MIXTURE PROPORTION"):
-        build_native_source_datasets([], family="qwen_edit")
+def test_build_native_source_datasets_refuses_an_empty_source_list() -> None:
+    """The dataloader half of the gap is LANDED (``data/multisource_native``), so the old
+    ``NotImplementedError`` this test used to assert is gone — the three pieces it named (per-source
+    provenance, a mixture-proportion sampler, a census) now exist. What the builder still refuses is
+    a call with nothing to build from.
+
+    NOTE the config layer's refusal is UNCHANGED: ``data.sources`` is still rejected on native
+    families at load, because ``extraction`` on ltx/h3 describes PREPROCESS work (those families
+    consume precomputed latents) and accepting it here would be a config nothing honours. This
+    builder is reachable programmatically, not yet from a config.
+    """
+    with pytest.raises(ValueError, match="no sources"):
+        build_native_source_datasets([], family="qwen_edit", max_steps=10)
+
+
+def test_build_native_source_datasets_requires_a_per_source_cache_root() -> None:
+    """A native corpus is addressed by its OWN cache_root; the single ``preprocessed_data_root``
+    cannot stand in for one without inventing a cache identity nobody wrote."""
+
+    class _Spec:
+        id = "a"
+        cache_root = None
+        num_repeats = 1
+
+    with pytest.raises(ValueError, match="cache_root"):
+        build_native_source_datasets([_Spec()], family="qwen_edit", max_steps=10)
 
 
 # ==================================================================================================

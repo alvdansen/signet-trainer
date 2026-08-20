@@ -52,22 +52,70 @@ from typing import Sequence
 NATIVE_FAMILIES: tuple[str, ...] = ("ltx", "h3", "qwen_edit")
 
 
-def build_native_source_datasets(sources: Sequence[object], *, family: str) -> object:
-    """Build a weighted multi-corpus dataset for signet's native loop. NOT LANDED.
+def build_native_source_datasets(
+    sources: Sequence[object],
+    *,
+    family: str,
+    max_steps: int,
+    seed: int = 0,
+) -> object:
+    """Build a weighted multi-corpus dataset + sampler + census for signet's native loop.
 
-    Raises ``NotImplementedError`` naming what would land it. This is the symbol
-    ``config/schema.py``'s native-family refusal points at, so the message an operator reads at
-    config load and the work that closes the gap have one name between them.
+    Lands the DATALOADER half of the gap this module documents: a multi-corpus dataset with
+    per-source provenance, a weighted sampler reading ``num_repeats`` as a MIXTURE PROPORTION, and
+    a per-source census so a silently-uniform draw is visible. Implementation (and the torch
+    import) lives in ``data/multisource_native`` so this module stays stdlib-only at module scope —
+    ``config/schema.py:88`` imports ``NATIVE_FAMILIES`` from here.
+
+    STILL OPEN, deliberately, and NOT decided by this function:
+
+    * **Dataloader vs preprocess.** This is the dataloader shape — the one that makes
+      ``num_repeats`` re-weightable without a re-encode. The preprocess shape (mix at encode time)
+      remains a legitimate alternative and a joint call; see this module's header.
+    * **``extraction`` on ltx/h3 still describes PREPROCESS work.** Those families consume
+      PRECOMPUTED latents, so clip windowing already happened in the encode pass. This function
+      balances corpora; it does NOT make ``extraction: head|uniform|...`` meaningful at load time.
+      Honouring the video vocabulary natively is a preprocess-pass change, not a loader one.
+
+    Args:
+        sources: the ``SourceSpec`` list; each needs ``id``, ``cache_root`` and ``num_repeats``.
+        family: the model family, for error text only — the caller owns the native/runner split.
+        max_steps: the run's step budget. The mixture is a share OF THIS, which is what makes the
+            step-driven reading of ``num_repeats`` well defined.
+        seed: makes the draw reproducible so two runs are comparable.
+
+    Returns:
+        ``(dataset, sampler, census_rows)``.
     """
-    raise NotImplementedError(
-        f"build_native_source_datasets: data.sources has no consumer on family {family!r}. "
-        f"signet's native loop reads ONE data.preprocessed_data_root through "
-        f"signet_trainer.data.precomputed and takes no source list, and num_repeats means "
-        f"something different on a STEP-driven loop than it does on musubi's EPOCH-driven one "
-        f"(SourceSpec.num_repeats). Landing native support needs, in order: a multi-corpus "
-        f"dataset with per-source provenance, a weighted sampler that reads num_repeats as a "
-        f"MIXTURE PROPORTION, and a per-source census line so a silently-uniform draw is visible. "
-        f"Until then data.sources is legal only on model.family 'wan' (the musubi-tuner runner), "
-        f"which consumes it via signet_trainer.runners.musubi_toml.render_from_config; "
-        f"{len(sources)} source(s) were offered."
+    from signet_trainer.data.multisource_native import (  # noqa: PLC0415 — HEAVY tier, see docstring
+        MixtureSampler,
+        MultiSourceDataset,
+        census,
     )
+    from signet_trainer.data.precomputed import PrecomputedDataset  # noqa: PLC0415
+
+    if not sources:
+        raise ValueError(
+            f"build_native_source_datasets: no sources offered on family {family!r}."
+        )
+    ids: list[str] = []
+    weights: list[int] = []
+    corpora: list[object] = []
+    for spec in sources:
+        sid = getattr(spec, "id", None)
+        root = getattr(spec, "cache_root", None)
+        repeats = getattr(spec, "num_repeats", None)
+        if not sid or root is None or repeats is None:
+            raise ValueError(
+                f"build_native_source_datasets: source {sid!r} is missing id/cache_root/"
+                f"num_repeats. A native corpus is addressed by its OWN cache_root — the single "
+                f"data.preprocessed_data_root cannot stand in for one without inventing a cache "
+                f"identity nobody wrote."
+            )
+        ids.append(str(sid))
+        weights.append(int(repeats))
+        corpora.append(PrecomputedDataset(str(root)))
+
+    dataset = MultiSourceDataset(corpora, ids)
+    sampler = MixtureSampler(dataset, weights, num_samples=int(max_steps), seed=seed)
+    return dataset, sampler, census(sampler)
