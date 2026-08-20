@@ -621,7 +621,14 @@ wan_musubi_image = (
         _MUSUBI_CHECKOUT_COMMAND,
         f"cd {MUSUBI_TUNER_ROOT} && pip3 install torch torchvision "
         "--index-url https://download.pytorch.org/whl/cu124",
-        f"cd {MUSUBI_TUNER_ROOT} && pip3 install -r requirements.txt",
+        # ⚠ CORRECTED 2026-08-20, first-ever build of this image: the transcription source
+        # (train_kohya.py:32) installed ``-r requirements.txt`` against the OLDER musubi it was
+        # written for, but at the pinned SHA (8934cfb…, 2026-08-12) upstream carries pyproject.toml
+        # ONLY — no requirements.txt exists in the tree (verified via the GitHub tree API), so the
+        # transcribed line can never have built and failed on the first hydration that touched it.
+        # ``pip install -e .`` is the pyproject-era equivalent: musubi's own metadata stays the
+        # single authority on its dependencies, which is the property the note above demands.
+        f"cd {MUSUBI_TUNER_ROOT} && pip3 install -e .",
     )
     # ⛔ pydantic 1.10.13 — musubi's pin, and the reason this image cannot load a SignetConfig. See
     # the ⛔⛔ banner. ``albumentations==1.4.3`` and ``hf_transfer`` are likewise transcribed.
