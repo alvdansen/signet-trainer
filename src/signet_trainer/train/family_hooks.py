@@ -42,6 +42,7 @@ LOOP_HOOKS_BY_FAMILY: dict[str, str] = {
     "ltx": "train/loop.py's own default — build_step_deps() + training_step (loop.py:300-321)",
     "h3": "modal/fns.py::h3_train's inline _h3_step closure (fns.py:4111-4141)",
     "qwen_edit": "train/qwen_edit_step.build_qwen_edit_step_fn + qwen_edit_collate_fn",
+    "qwen_image": "train/qwen_image_step.build_qwen_image_step_fn + qwen_image_collate_fn",
 }
 
 
@@ -107,6 +108,25 @@ def build_loop_hooks(family: str, **kwargs: Any) -> LoopHooks:
             "lift that closure into train/h3_step.py as build_h3_step_fn(strategy, ...) and "
             "register it in this branch — the qwen_edit branch below is the shape to copy. Do NOT "
             "fall back to LoopHooks(None, None): that is the LTX forward."
+        )
+
+    if family == "qwen_image":
+        from signet_trainer.train.qwen_image_step import (  # noqa: PLC0415 — family-local
+            build_qwen_image_step_fn,
+            qwen_image_collate_fn,
+        )
+
+        missing = [name for name in ("strategy", "seed") if name not in kwargs]
+        if missing:
+            raise ValueError(
+                f"build_loop_hooks('qwen_image') requires {missing}: the step needs an already-"
+                f"constructed QwenImageStrategy (it carries pack_fn / device / dtype) and the run "
+                f"seed (it owns the torch.Generator driving the strategy's noise draw — loop.py "
+                f"hands a numpy Generator, which torch.randn cannot consume)."
+            )
+        return LoopHooks(
+            step_fn=build_qwen_image_step_fn(**kwargs),
+            collate_fn=qwen_image_collate_fn,
         )
 
     # family == "qwen_edit"

@@ -578,6 +578,12 @@ _FORWARD_SITE_REGISTRY: dict[tuple[str, str, str, str | None], tuple[str, str]] 
         _TRAINING_STEP,
         "the LTX training forward — same reason.",
     ),
+    ("train/qwen_image_step.py", "_qwen_image_step", "model_", None): (
+        _TRAINING_STEP,
+        "the qwen_image (family #5) training forward — it MUST build a graph; loop.py:353 calls "
+        "backward() on what it returns. Same bare-forward posture as qwen_edit (no autocast, "
+        "QWEN_EDIT_AUTOCAST doctrine; same transformer).",
+    ),
     ("train/qwen_edit_step.py", "_qwen_edit_step", "model_", None): (
         _TRAINING_STEP,
         "the qwen_edit training forward — it MUST build a graph; loop.py:353 calls backward() on "
