@@ -46,7 +46,15 @@ _SOURCES_OPT_IN = {
     # (first live dispatch, 16 epochs, wan_reference/wan21_kaboom.safetensors). Deliberately kept
     # in configs/ as the reproducibility record; sole delta from the example is modal caps.
     "wan21_kaboom_smoke.yaml",
+    # W4 — the first NATIVE-family sources config: per-source preprocess (globbed image corpora,
+    # per-source cache roots) + train-stage mixture on family qwen_image. The wan subset below is
+    # pinned separately.
+    "qwen_image_multisource.example.yaml",
 }
+
+#: The wan subset of the opt-in set — the configs the musubi RUNNER consumes. Pinned separately
+#: since W4, when the declaring set stopped being wan-only.
+_WAN_SOURCES = {"wan21_kaboom.example.yaml", "wan21_kaboom_smoke.yaml"}
 
 
 # ==================================================================================================
@@ -162,12 +170,12 @@ def test_only_the_opt_in_config_declares_sources_so_absence_is_the_identity_path
     )
 
 
-def test_every_other_config_stays_on_a_native_family() -> None:
+def test_the_wan_subset_of_the_opt_in_is_pinned_by_family() -> None:
     """The opt-in is fenced by FAMILY too, not only by the ``sources`` key.
 
-    Since W3, native families CAN carry ``kind: image`` sources (train-stage mixture) — but no
-    shipped config does yet, so the declaring set and the wan set still coincide. When a native
-    example config lands (per-source preprocess, W4), BOTH pins update together, deliberately.
+    Since W4 the declaring set is no longer wan-only (qwen_image_multisource.example.yaml is the
+    first native-family sources config), so the family fence is pinned as a SUBSET: every config
+    on family wan declares sources, and the wan subset is exactly ``_WAN_SOURCES``.
     """
     families = {
         path.name: (yaml.safe_load(path.read_text(encoding="utf-8")) or {})
@@ -176,9 +184,10 @@ def test_every_other_config_stays_on_a_native_family() -> None:
         for path in sorted((_REPO / "configs").glob("*.yaml"))
     }
     wan_configs = {name for name, family in families.items() if family == "wan"}
-    assert wan_configs == _SOURCES_OPT_IN, (
-        f"configs on family 'wan' are {sorted(wan_configs)}, expected {sorted(_SOURCES_OPT_IN)}"
+    assert wan_configs == _WAN_SOURCES, (
+        f"configs on family 'wan' are {sorted(wan_configs)}, expected {sorted(_WAN_SOURCES)}"
     )
+    assert _WAN_SOURCES <= _SOURCES_OPT_IN, "every wan config declares sources — the runner requires it"
 
 
 def test_source_spec_is_declared_exactly_once() -> None:

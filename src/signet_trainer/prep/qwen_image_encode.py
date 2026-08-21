@@ -58,9 +58,11 @@ __all__ = [
     "QWEN_IMAGE_PROMPT_TEMPLATE",
     "QWEN_IMAGE_PROMPT_TEMPLATE_START_IDX",
     "QWEN_IMAGE_TOKENIZER_MAX_LENGTH",
+    "QWEN_IMAGE_CORPUS_SUFFIXES",
     "assert_qwen_image_cache_complete",
     "assert_qwen_image_template_parity",
     "encode_qwen_image_text_conditions",
+    "qwen_image_source_rows",
     "qwen_image_text_cache_key",
     "write_qwen_image_precomputed",
 ]
@@ -337,3 +339,59 @@ def assert_qwen_image_cache_complete(
             "dataset rather than raising."
         )
     return f"{len(expected)} sample(s) x {len(QWEN_IMAGE_PRECOMPUTED_DIRS)} source(s)"
+
+
+#: The still-image corpus suffixes a ``kind: image`` source globs (musubi's own set for image
+#: directories, minus formats PIL cannot open without plugins).
+QWEN_IMAGE_CORPUS_SUFFIXES: tuple[str, ...] = (".jpg", ".jpeg", ".png", ".webp")
+
+
+def qwen_image_source_rows(directory: str, caption_extension: str = ".txt") -> list[dict[str, str]]:
+    """Enumerate a ``kind: image`` source directory into manifest-shaped rows.
+
+    The per-source counterpart of the metadata.jsonl walk: each corpus image pairs with a sidecar
+    caption file (``<stem><caption_extension>``, musubi's image-dataset convention) and becomes a
+    ``{"media_path": <rel>, "caption": <sidecar text>}`` row — the SAME row shape
+    ``_h3_manifest_rows`` yields, so the encode phases run unchanged over either origin.
+
+    ⚠ DIVERGENCE FROM MUSUBI, deliberate: musubi silently DROPS an image without a caption at
+    glob time (the corpus member contributes nothing at a perfectly ordinary loss). Here a missing
+    sidecar ABORTS, naming the files — a declared corpus member that cannot train is an error, not
+    a warning. An empty directory (or one with no recognized image) aborts for the same reason.
+    """
+    root = Path(directory)
+    if not root.is_dir():
+        raise RuntimeError(
+            f"[qwen_image_preprocess] source directory {directory!r} does not exist on the "
+            f"Volume — the path is carried as data and checked here, where it is mounted."
+        )
+    media = sorted(
+        p for p in root.rglob("*")
+        if p.is_file() and p.suffix.lower() in QWEN_IMAGE_CORPUS_SUFFIXES
+    )
+    if not media:
+        raise RuntimeError(
+            f"[qwen_image_preprocess] source directory {directory!r} holds no corpus image "
+            f"({'/'.join(QWEN_IMAGE_CORPUS_SUFFIXES)}) — an empty source would contribute zero "
+            f"samples at a perfectly ordinary loss."
+        )
+    rows: list[dict[str, str]] = []
+    missing: list[str] = []
+    for m in media:
+        sidecar = m.with_suffix(caption_extension)
+        rel = m.relative_to(root).as_posix()
+        if not sidecar.is_file():
+            missing.append(rel)
+            continue
+        rows.append(
+            {"media_path": rel, "caption": sidecar.read_text(encoding="utf-8").strip()}
+        )
+    if missing:
+        shown = ", ".join(missing[:10]) + (" …" if len(missing) > 10 else "")
+        raise RuntimeError(
+            f"[qwen_image_preprocess] {len(missing)} corpus image(s) in {directory!r} have no "
+            f"{caption_extension} caption sidecar: {shown}. musubi would silently DROP these; "
+            f"here a declared corpus member that cannot train is an error. Add the sidecars or "
+            f"remove the images."
+        )
+    return rows

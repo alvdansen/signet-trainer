@@ -834,11 +834,30 @@ def _qwen_image_encode_params(cfg: object) -> dict[str, object] | None:
             "The TOKENIZER is a pipeline-root component (<root>/tokenizer/) and cannot be composed "
             "from model.text_encoder_id. Add e.g. `pipeline_root_id: qwen-image`."
         )
-    if not cfg.data.metadata_path:
-        raise SystemExit(
-            "[signet-entrypoint] data.metadata_path is unset — the pre-encode walks the manifest. "
-            "Aborting before any dispatch."
-        )
+    if cfg.data.sources is not None:
+        # W4 — the per-source plan: each kind: image source is globbed container-side from its
+        # directory, encoded at its OWN area budget, and written under its OWN resolved cache
+        # root (the layout resolve_train_corpus mixes at train time). The single-corpus trio
+        # (metadata_path / training_dims' W,H) is not read in this mode.
+        sources_plan: list[dict[str, object]] | None = [
+            {
+                "id": src.id,
+                "directory": src.directory,
+                "cache_root": src.resolve_cache_root(cfg.data.preprocessed_data_root),
+                "caption_extension": src.caption_extension or cfg.data.caption_extension,
+                "width": src.resolution[0],
+                "height": src.resolution[1],
+            }
+            for src in cfg.data.sources
+        ]
+    else:
+        sources_plan = None
+        if not cfg.data.metadata_path:
+            raise SystemExit(
+                "[signet-entrypoint] data.metadata_path is unset — the pre-encode walks the "
+                "manifest (or declare data.sources for the per-source corpus path). Aborting "
+                "before any dispatch."
+            )
     width, height, _frames = cfg.training_dims
     return {
         "metadata_path": cfg.data.metadata_path,
@@ -851,6 +870,7 @@ def _qwen_image_encode_params(cfg: object) -> dict[str, object] | None:
         "vae_id": cfg.model.vae_id,
         "text_encoder_id": cfg.model.text_encoder_id,
         "pipeline_root_id": cfg.model.pipeline_root_id,
+        "sources_plan": sources_plan,
     }
 
 

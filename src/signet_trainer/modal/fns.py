@@ -7282,14 +7282,26 @@ def qwen_image_preprocess(
     vae_id: str,
     text_encoder_id: str,
     pipeline_root_id: str | None,
+    sources_plan: list | None,
 ) -> str:
     """Stage 1 (qwen_image, family #5) — the base Qwen-Image T2I pre-encode. UNVALIDATED-ON-WEIGHTS.
 
     ``qwen_edit_preprocess`` with the control machinery deleted and the TEXT side swapped for the
     base pipeline's: a plain TOKENIZER (no processor, no images), the base template at drop_idx 34
     (runtime-ASSERTED against the live tokenizer — ``assert_qwen_image_template_parity``), and an
-    encoder call that passes NO vision inputs. Ten REQUIRED kwargs, no defaults — a threading gap
+    encoder call that passes NO vision inputs. Eleven REQUIRED kwargs, no defaults — a threading gap
     is a TypeError at dispatch, before a container is allocated.
+
+    MULTI-SOURCE (W4): ``sources_plan`` is ``None`` for the single-corpus path (metadata.jsonl at
+    ``target_width x target_height`` into ``output_dir`` — byte-identical to the pre-W4 arm) or a
+    list of per-source units ``{id, directory, cache_root, caption_extension, width, height}``
+    built by the entrypoint from ``data.sources``. In sources mode each unit's corpus is globbed
+    from its directory (sidecar captions; a missing sidecar ABORTS — musubi would silently drop),
+    encoded at ITS OWN area budget, and written under ITS OWN cache_root — the per-source layout
+    ``resolve_train_corpus`` mixes at train time. The encoders load ONCE for all units. The
+    single-corpus trio (metadata_path / target_width / target_height) is not read in sources mode;
+    the empty-caption payload is written at ``output_dir`` (the cache PARENT) in BOTH modes, which
+    is where qwen_image_train reads it.
 
     Body: (0) require-backend -> (1) arch gate, release=True -> PHASE A: tokenizer + encoder,
     template parity, per-sample text payloads + the EMPTY-caption payload -> free -> PHASE B: VAE,
@@ -7323,6 +7335,7 @@ def qwen_image_preprocess(
         assert_qwen_image_cache_complete,
         assert_qwen_image_template_parity,
         encode_qwen_image_text_conditions,
+        qwen_image_source_rows,
         qwen_image_text_cache_is_current,
         qwen_image_text_cache_key,
         write_qwen_image_precomputed,
@@ -7341,14 +7354,36 @@ def qwen_image_preprocess(
     )
     print(f"[qwen_image_preprocess] arch gate passed -> {gate_line}")
 
-    rows = _h3_manifest_rows(metadata_path)
-    data_root = Path(metadata_path).parent
-    output_root = Path(output_dir)
-    print(
-        f"[qwen_image_preprocess] {len(rows)} sample(s); target {target_width}x{target_height}; "
-        f"NO control block (T2I). Text side is the BASE pipeline's: plain tokenizer, no vision "
-        f"inputs, drop_idx asserted on the live tokenizer below."
-    )
+    if sources_plan is None:
+        units: list[dict] = [
+            {
+                "label": "corpus",
+                "rows": _h3_manifest_rows(metadata_path),
+                "data_root": Path(metadata_path).parent,
+                "output_root": Path(output_dir),
+                "area_px": int(target_width) * int(target_height),
+            }
+        ]
+    else:
+        units = [
+            {
+                "label": str(src["id"]),
+                "rows": qwen_image_source_rows(
+                    str(src["directory"]), str(src["caption_extension"])
+                ),
+                "data_root": Path(str(src["directory"])),
+                "output_root": Path(str(src["cache_root"])),
+                "area_px": int(src["width"]) * int(src["height"]),
+            }
+            for src in sources_plan
+        ]
+    for unit in units:
+        print(
+            f"[qwen_image_preprocess] source {unit['label']!r}: {len(unit['rows'])} sample(s); "
+            f"area budget {unit['area_px']} px -> {unit['output_root']}; NO control block (T2I). "
+            f"Text side is the BASE pipeline's: plain tokenizer, no vision inputs, drop_idx "
+            f"asserted on the live tokenizer below."
+        )
 
     # ── PHASE A — text conditions, TEXT-ONLY. Tokenizer from the pipeline root's ``tokenizer/``
     # partition (a base Qwen-Image snapshot's layout; the qwen_edit processor-vs-text_encoder
@@ -7369,39 +7404,47 @@ def qwen_image_preprocess(
     # vision requirement would abort every T2I run on a component this family never calls.
     quantize_qwen_edit(text_encoder, what="the Qwen2.5-VL text encoder (text-only use)")
 
-    plans: list[dict] = []
-    for index, row in enumerate(rows):
-        media_path = str(row["media_path"])
-        plans.append(
-            {
-                "row": row,
-                "index": index,
-                "media_path": media_path,
-                "stem": Path(media_path).stem,
-                "rel": _qwen_edit_output_rel(media_path),
-                "caption": str(row.get("caption", "")),
-            }
-        )
-
     text_written = 0
-    for plan in plans:
-        cache_key = qwen_image_text_cache_key(
-            caption=plan["caption"], text_encoder_id=text_encoder_id
-        )
-        if cache_text_embeddings:
-            existing = output_root / "qwen_image_conditions" / Path(plan["rel"]).with_suffix(".pt")
-            if existing.is_file():
-                try:
-                    payload = torch.load(existing, map_location="cpu", weights_only=True)
-                except Exception:  # noqa: BLE001 — an unreadable cache entry is a re-encode, not an abort
-                    payload = None
-                if payload is not None and qwen_image_text_cache_is_current(payload, cache_key):
-                    continue
-        text_payload = encode_qwen_image_text_conditions(
-            text_encoder, tokenizer, plan["caption"], cache_key=cache_key
-        )
-        write_qwen_image_precomputed(output_root, plan["rel"], text=text_payload)
-        text_written += 1
+    text_total = 0
+    for unit in units:
+        plans: list[dict] = []
+        for index, row in enumerate(unit["rows"]):
+            media_path = str(row["media_path"])
+            plans.append(
+                {
+                    "row": row,
+                    "index": index,
+                    "media_path": media_path,
+                    "stem": Path(media_path).stem,
+                    "rel": _qwen_edit_output_rel(media_path),
+                    "caption": str(row.get("caption", "")),
+                }
+            )
+        unit["plans"] = plans
+        text_total += len(plans)
+
+        for plan in plans:
+            cache_key = qwen_image_text_cache_key(
+                caption=plan["caption"], text_encoder_id=text_encoder_id
+            )
+            if cache_text_embeddings:
+                existing = (
+                    unit["output_root"]
+                    / "qwen_image_conditions"
+                    / Path(plan["rel"]).with_suffix(".pt")
+                )
+                if existing.is_file():
+                    try:
+                        payload = torch.load(existing, map_location="cpu", weights_only=True)
+                    except Exception:  # noqa: BLE001 — an unreadable cache entry is a re-encode, not an abort
+                        payload = None
+                    if payload is not None and qwen_image_text_cache_is_current(payload, cache_key):
+                        continue
+            text_payload = encode_qwen_image_text_conditions(
+                text_encoder, tokenizer, plan["caption"], cache_key=cache_key
+            )
+            write_qwen_image_precomputed(unit["output_root"], plan["rel"], text=text_payload)
+            text_written += 1
     # THE EMPTY-CAPTION PAYLOAD — written every run (one cheap encode) at the output ROOT, outside
     # the paired dirs. This is what makes qwen_image.caption_dropout_rate REAL on this family: the
     # per-step swap has a cached operand, and QwenImageStrategy._text raises loudly if it is
@@ -7412,12 +7455,13 @@ def qwen_image_preprocess(
         "",
         cache_key=qwen_image_text_cache_key(caption="", text_encoder_id=text_encoder_id),
     )
-    output_root.mkdir(parents=True, exist_ok=True)
-    torch.save(empty_payload, output_root / QWEN_IMAGE_EMPTY_CAPTION_FILENAME)
+    Path(output_dir).mkdir(parents=True, exist_ok=True)
+    torch.save(empty_payload, Path(output_dir) / QWEN_IMAGE_EMPTY_CAPTION_FILENAME)
     print(
-        f"[qwen_image_preprocess] PHASE A done — wrote {text_written} of {len(plans)} "
-        f"qwen_image_conditions/ payload(s) ({len(plans) - text_written} already current) + the "
-        f"empty-caption payload ({QWEN_IMAGE_EMPTY_CAPTION_FILENAME})."
+        f"[qwen_image_preprocess] PHASE A done — wrote {text_written} of {text_total} "
+        f"qwen_image_conditions/ payload(s) ({text_total - text_written} already current) + the "
+        f"empty-caption payload at the cache parent ({QWEN_IMAGE_EMPTY_CAPTION_FILENAME} under "
+        f"{output_dir} — where qwen_image_train reads it, in both modes)."
     )
 
     # ── two-phase VRAM discipline, verbatim from the qwen_edit stage ─────────────────────────────
@@ -7434,24 +7478,31 @@ def qwen_image_preprocess(
     # ── PHASE B — target latents only (no control channel exists on this family) ─────────────────
     vae = load_qwen_edit_vae(str(WEIGHTS_DIR / vae_id), device="cuda", dtype=torch.float32)
     latents_mean, latents_std = qwen_edit_vae_latent_stats(vae)
-    target_area_px = int(target_width) * int(target_height)
-    for plan in plans:
-        target_prepared = prepare_qwen_edit_image(
-            _h3_open_reference_image(data_root / plan["media_path"]), target_area_px
+    for unit in units:
+        for plan in unit["plans"]:
+            target_prepared = prepare_qwen_edit_image(
+                _h3_open_reference_image(unit["data_root"] / plan["media_path"]),
+                unit["area_px"],
+            )
+            target_payload = encode_qwen_edit_target_latents(
+                vae, target_prepared, latents_mean, latents_std, stem=plan["stem"]
+            )
+            write_qwen_image_precomputed(unit["output_root"], plan["rel"], target=target_payload)
+        print(
+            f"[qwen_image_preprocess] PHASE B: source {unit['label']!r} — "
+            f"{len(unit['plans'])} target payload(s)."
         )
-        target_payload = encode_qwen_edit_target_latents(
-            vae, target_prepared, latents_mean, latents_std, stem=plan["stem"]
-        )
-        write_qwen_image_precomputed(output_root, plan["rel"], target=target_payload)
-    print(f"[qwen_image_preprocess] PHASE B done — {len(plans)} target payload(s).")
 
-    census = assert_qwen_image_cache_complete(
-        output_root, [str(plan["rel"]) for plan in plans]
-    )
+    censuses = [
+        assert_qwen_image_cache_complete(
+            unit["output_root"], [str(plan["rel"]) for plan in unit["plans"]]
+        )
+        for unit in units
+    ]
     dataset_vol.commit()
     summary = (
-        f"[qwen_image_preprocess] done — {census} committed to the dataset Volume under "
-        f"{output_dir} ('done' is the file on the Volume, not a log line)."
+        f"[qwen_image_preprocess] done — {'; '.join(censuses)} committed to the dataset Volume "
+        f"({len(units)} source(s)) ('done' is the file on the Volume, not a log line)."
     )
     print(summary)
     return summary

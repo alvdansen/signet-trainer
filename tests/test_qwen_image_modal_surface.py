@@ -47,7 +47,7 @@ def _entrypoint():
 # ------------------------------------------------------------------- params threading
 
 
-def test_encode_params_threads_all_ten_required_kwargs_from_the_example():
+def test_encode_params_threads_all_eleven_required_kwargs_from_the_example():
     params = _entrypoint()._qwen_image_encode_params(load_config(_EXAMPLE))
     assert params is not None
     assert set(params) == {
@@ -61,9 +61,84 @@ def test_encode_params_threads_all_ten_required_kwargs_from_the_example():
         "vae_id",
         "text_encoder_id",
         "pipeline_root_id",
+        "sources_plan",
     }
     assert params["target_width"] == 1024 and params["target_height"] == 1024
     assert params["pipeline_root_id"] == "qwen-image"
+    assert params["sources_plan"] is None, "no sources declared -> the single-corpus path"
+
+
+def _example_with_sources() -> dict:
+    import yaml  # noqa: PLC0415
+
+    payload = yaml.safe_load(_EXAMPLE.read_text(encoding="utf-8"))
+    payload["data"].pop("metadata_path", None)  # the per-source path must not require it
+    payload["data"]["sources"] = [
+        {
+            "id": "stills",
+            "kind": "image",
+            "directory": "/data/bruno/stills",
+            "resolution": [1024, 1024],
+            "extraction": "image",
+        },
+        {
+            "id": "hero",
+            "kind": "image",
+            "directory": "/data/bruno/hero",
+            "resolution": [1280, 720],
+            "extraction": "image",
+            "num_repeats": 3,
+            "cache_root": "/vol/pre/cache_hero",
+            "caption_extension": ".caption",
+        },
+    ]
+    return payload
+
+
+def test_encode_params_builds_the_per_source_plan_without_requiring_metadata():
+    """W4: with data.sources declared, each kind: image source becomes one plan unit — globbed
+    from its OWN directory, encoded at its OWN area budget, written under its OWN resolved cache
+    root — and data.metadata_path is not required (the manifest walk is the OTHER mode)."""
+    from signet_trainer.config.schema import SignetConfig  # noqa: PLC0415
+
+    cfg = SignetConfig.model_validate(_example_with_sources())
+    params = _entrypoint()._qwen_image_encode_params(cfg)
+    assert params is not None
+    plan = params["sources_plan"]
+    assert [u["id"] for u in plan] == ["stills", "hero"]
+    root = cfg.data.preprocessed_data_root
+    assert plan[0]["cache_root"] == f"{root}/cache/stills", "unnamed root derives <root>/cache/<id>"
+    assert plan[1]["cache_root"] == "/vol/pre/cache_hero", "declared cache_root wins"
+    assert plan[0]["caption_extension"] == ".txt", "run-level default inherited"
+    assert plan[1]["caption_extension"] == ".caption", "per-source override wins"
+    assert (plan[1]["width"], plan[1]["height"]) == (1280, 720)
+
+
+def test_source_rows_globs_sidecar_captions_and_refuses_a_missing_one(tmp_path):
+    """The container-side corpus walk: media + sidecar -> manifest-shaped rows; a corpus member
+    without a caption ABORTS naming it (musubi would silently DROP it — the divergence is the
+    point), and an empty directory aborts rather than contributing zero samples silently."""
+    from signet_trainer.prep.qwen_image_encode import qwen_image_source_rows  # noqa: PLC0415
+
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "a.jpg").write_bytes(b"x")
+    (tmp_path / "a.txt").write_text("bruno on a scaffold", encoding="utf-8")
+    (tmp_path / "sub" / "b.png").write_bytes(b"x")
+    (tmp_path / "sub" / "b.txt").write_text("bruno at a desk", encoding="utf-8")
+    rows = qwen_image_source_rows(str(tmp_path))
+    assert rows == [
+        {"media_path": "a.jpg", "caption": "bruno on a scaffold"},
+        {"media_path": "sub/b.png", "caption": "bruno at a desk"},
+    ]
+
+    (tmp_path / "c.jpg").write_bytes(b"x")  # no sidecar
+    with pytest.raises(RuntimeError, match="c.jpg"):
+        qwen_image_source_rows(str(tmp_path))
+
+    empty = tmp_path / "nothing"
+    empty.mkdir()
+    with pytest.raises(RuntimeError, match="no corpus image"):
+        qwen_image_source_rows(str(empty))
 
 
 def test_encode_params_is_none_for_other_families():

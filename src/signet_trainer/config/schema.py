@@ -3115,6 +3115,9 @@ class SignetConfig(_Base):
                 name
                 for name in _MUSUBI_GENERAL_FIELDS
                 if getattr(self.data, name) != DataConfig.model_fields[name].default
+                # caption_extension IS read on a native family once sources are declared: it is
+                # the run-level sidecar default the per-source glob inherits (W4 preprocess).
+                and not (name == "caption_extension" and self.data.sources is not None)
             ]
             if nondefault_general:
                 raise ValueError(

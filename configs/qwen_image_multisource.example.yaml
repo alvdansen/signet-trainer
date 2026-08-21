@@ -1,0 +1,82 @@
+# Base Qwen-Image T2I prime, MULTI-SOURCE — the first NATIVE-family `data.sources` config (W4).
+#
+# WHAT THIS SHOWS: musubi's corpus-balancing idea on signet's own loop — two still-image corpora
+# with different area budgets and a 3:1 repeat weight, each preprocessed into ITS OWN cache and
+# mixed at train time. `num_repeats` here is a MIXTURE PROPORTION of the fixed step budget
+# (signet's loop is STEP-driven), NOT musubi's epoch run-length — an operator who reads one onto
+# the other is wrong by 3x in data balance.
+#
+#   --mode preprocess : each source is globbed from its directory (sidecar captions; a missing
+#                       sidecar ABORTS — musubi would silently drop it), encoded at its own area
+#                       budget, and written under its resolved cache root:
+#                         stills -> <preprocessed_data_root>/cache/stills   (derived)
+#                         hero   -> <preprocessed_data_root>/cache/hero     (derived)
+#                       The empty-caption payload lands at the cache PARENT (train reads it there).
+#   --mode train      : resolve_train_corpus mixes the two caches ~3:1 (hero over-drawn relative
+#                       to its size), census printed before any sustained spend.
+#
+# `metadata.jsonl` is NOT required in this mode — the manifest walk is the single-corpus path.
+# Video sources on this family are refused permanently (F is pinned to 1).
+training_dims: [1024, 1024, 1]
+
+data:
+  preprocessed_data_root: /dataset/.precomputed_qwen_image_ms
+  num_dataloader_workers: 2
+  batch_size: 1
+  resolution_buckets:
+    - 1024x1024x1
+  sources:
+    - id: stills
+      kind: image
+      directory: /dataset/bruno_ms/stills
+      resolution: [1024, 1024]     # area budget for prepare_qwen_edit_image, per source
+      extraction: image
+    - id: hero
+      kind: image
+      directory: /dataset/bruno_ms/hero
+      resolution: [1280, 720]      # a DIFFERENT budget — resolution-vs-balance inside one run
+      extraction: image
+      num_repeats: 3               # MIXTURE proportion (step-driven loop), not epoch run-length
+
+lora:
+  rank: 42
+  alpha: 42
+  dropout: 0.0
+
+training:
+  max_steps: 3000
+  learning_rate: 5.0e-5
+  weight_decay: 0.01
+  optimizer: adamw8bit
+  betas: [0.9, 0.999]
+  eps: 1.0e-8
+  max_grad_norm: 1.0
+  gradient_accumulation_steps: 1
+  scheduler: constant
+  warmup_steps: 0
+  checkpoint_every: 250
+  mixed_precision: bf16
+  gradient_checkpointing: true
+  seed: 42
+
+model:
+  family: qwen_image
+  pipeline_root_id: qwen-image
+  model_id: qwen-image/transformer
+  text_encoder_id: qwen-image/text_encoder
+  vae_id: qwen-image/vae
+
+qwen_image:
+  prompt_tokens_estimate: 256
+  caption_dropout_rate: 0.0
+  max_packed_rows: 0
+
+modal:
+  hourly_rate_usd: 1.64      # [ASSUMED] A100-80GB $/hr — modal/cost.py's own annotation
+  est_hours: 3.1             # ⚠ DECLARED, NOT MEASURED (see qwen_image.example.yaml's note)
+  cost_guardrail_usd: 50.0
+
+seed: 42
+
+validation:
+  frame_count: 1
