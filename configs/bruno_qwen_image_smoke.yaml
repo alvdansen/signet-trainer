@@ -1,0 +1,67 @@
+# Bruno prime SMOKE — the family #5 UNVALIDATED-ON-WEIGHTS first-run gate (§7.4-style).
+#
+# PURPOSE: prove signet's qwen_image path on live weights. 300 steps, checkpoint at 250; the band
+# is read LOCALLY (diffusers) against the ai-toolkit round-1 reference — SAME dataset (bruno, 38),
+# SAME rank/alpha 42/42, SAME lr 5e-5 — so the cross-stack comparison is direct.
+#
+# SPEND (Timothy-approved 2026-08-20, "under $15"): est_hours 0.5 is a DECLARED estimate
+# (no A100 s/it measured for base Qwen-Image in this program; A6000 reference = 3.68 s/it).
+# Worst-case ceiling = 1.64 x 0.5 x 1.5 x 11 lives = $13.53; expected actual ~$1-2.
+# session_cap_usd raised to 15 to match the approval, so the gate passes without an interactive
+# ask on the ceiling; the guardrail stays at the house 50.
+output_dir: bruno_qwen_image_smoke
+training_dims: [1024, 1024, 1]
+
+data:
+  metadata_path: /dataset/bruno/metadata.jsonl
+  preprocessed_data_root: /dataset/.precomputed_bruno_qwen_image
+  num_dataloader_workers: 2
+  batch_size: 1
+  resolution_buckets:
+    - 1024x1024x1
+
+lora:
+  # Mirrors the ai-toolkit Bruno r1 reference (rank 42 / alpha 42, PEFT scale 1.0). No chain lock
+  # on the prime family; target_modules omitted -> the 14-leaf family default (840 modules).
+  rank: 42
+  alpha: 42
+  dropout: 0.0
+
+training:
+  max_steps: 300
+  learning_rate: 5.0e-5
+  weight_decay: 0.01
+  optimizer: adamw8bit
+  betas: [0.9, 0.999]
+  eps: 1.0e-8
+  max_grad_norm: 1.0
+  gradient_accumulation_steps: 1
+  scheduler: constant
+  warmup_steps: 0
+  checkpoint_every: 250
+  mixed_precision: bf16
+  gradient_checkpointing: true
+  seed: 42
+
+model:
+  family: qwen_image
+  pipeline_root_id: qwen-image
+  model_id: qwen-image/transformer
+  text_encoder_id: qwen-image/text_encoder
+  vae_id: qwen-image/vae
+
+qwen_image:
+  prompt_tokens_estimate: 256
+  caption_dropout_rate: 0.0
+  max_packed_rows: 0
+
+modal:
+  hourly_rate_usd: 1.64
+  est_hours: 0.5
+  cost_guardrail_usd: 50.0
+  session_cap_usd: 15.0
+
+seed: 42
+
+validation:
+  frame_count: 1

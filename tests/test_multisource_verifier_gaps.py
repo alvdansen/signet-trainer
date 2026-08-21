@@ -40,7 +40,13 @@ _REAL_TOML = _REPO / "docs" / "source-methods" / "musubi-wan21" / "wan21-dataset
 #: about the schema instead of about a YAML file's shape.
 _FIXTURE = _REPO / "configs" / "wan21_kaboom.example.yaml"
 #: The one config permitted to declare ``data.sources``. See the test that reads it.
-_SOURCES_OPT_IN = {"wan21_kaboom.example.yaml"}
+_SOURCES_OPT_IN = {
+    "wan21_kaboom.example.yaml",
+    # The oracle-run record (2026-08-21): the smoke copy that produced the wan reference artifact
+    # (first live dispatch, 16 epochs, wan_reference/wan21_kaboom.safetensors). Deliberately kept
+    # in configs/ as the reproducibility record; sole delta from the example is modal caps.
+    "wan21_kaboom_smoke.yaml",
+}
 
 
 # ==================================================================================================

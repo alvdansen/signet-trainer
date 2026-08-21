@@ -252,6 +252,7 @@ def train_loop(
     on_checkpoint: Any = None,
     step_fn: Any = None,
     collate_fn: Any = None,
+    sampler: Any = None,
 ) -> int:
     """Drive the step-driven loop: resume → forward/backward/step → checkpoint+commit.
 
@@ -287,6 +288,14 @@ def train_loop(
             strings and differently-shaped tensors, which the default collate would restructure;
             ``batch_size`` is LOCKED at 1 anyway, so taking the sample through untouched loses
             nothing.
+
+        sampler: optional ``torch.utils.data.Sampler`` driving WHICH index each step draws —
+            the third and last family-agnostic seam, added for native multi-source
+            (``data/multisource_native.MixtureSampler``: ``num_repeats`` as a MIXTURE PROPORTION,
+            deterministic under ``training.seed``). ``None`` (the default) keeps the shuffled
+            single-corpus behaviour byte-identical. Mutually exclusive with shuffling by torch's
+            own contract, so the sampler path sets ``shuffle=False`` — reproducibility then lives
+            in the sampler's OWN seed, not the loop's shuffle generator.
 
     Returns:
         The final ``global_step`` reached (== ``config.training.max_steps`` on a clean finish).
@@ -336,13 +345,19 @@ def train_loop(
     dataloader = DataLoader(
         dataset,
         batch_size=1,  # bs=1 LOCKED (multi-bucket: every sample carries its own shape)
-        shuffle=True,
+        # sampler and shuffle are mutually exclusive by torch's own contract: an injected sampler
+        # (the multi-source mixture) owns the draw order and carries its own seed; the default
+        # path keeps the seeded shuffle byte-identical.
+        shuffle=sampler is None,
+        sampler=sampler,
         num_workers=0,
         pin_memory=torch.cuda.is_available(),
         collate_fn=collate_fn,
-        generator=shuffle_generator,  # pin shuffle order to training.seed independently of any
-        # other torch draw (AUDIT #34 direction 1) — RandomSampler otherwise falls back to the
-        # global torch RNG, which other code (e.g. the flow-match noise draw) also consumes.
+        generator=shuffle_generator if sampler is None else None,  # pin shuffle order to
+        # training.seed independently of any other torch draw (AUDIT #34 direction 1) —
+        # RandomSampler otherwise falls back to the global torch RNG, which other code (e.g. the
+        # flow-match noise draw) also consumes. Irrelevant on the sampler path: the sampler seeds
+        # itself.
     )
 
     total_steps = t.max_steps  # STEP-driven, authoritative (NOT epoch — HANDOFF landmine 44)
