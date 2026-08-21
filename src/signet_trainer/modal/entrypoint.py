@@ -874,6 +874,19 @@ def _qwen_image_encode_params(cfg: object) -> dict[str, object] | None:
     }
 
 
+def _refuse_wan_native_until_arms_land(cfg: object) -> None:
+    """W5 fence: the native-engine CONFIG surface is live (schema, step, hooks, export) but the
+    Modal arms (wan-native preprocess/train on h3_gpu_image) land in the next commits — until
+    then a native dispatch would route into the MUSUBI runner arms with diffusers-directory ids,
+    failing deep in a metered container. Refuse at the gate instead."""
+    if getattr(cfg.model, "family", None) == "wan" and getattr(cfg.model, "wan_engine", "musubi") == "native":
+        raise SystemExit(
+            "[signet-entrypoint] model.wan_engine: native — the native wan Modal arms are not "
+            "wired yet (train/wan_step.py + conditioning/wan.py are; the dispatch is W5c). "
+            "Nothing was spent. Use wan_engine: musubi, or wait for the native arms."
+        )
+
+
 def _ltx_sources_plan(cfg: object) -> list | None:
     """The per-source plan for the LTX preprocess arms (W4b), or None for the manifest path.
 
@@ -1245,6 +1258,8 @@ def _wan_refuse_on_gaps(cfg: object, *, mode: str) -> None:
 def _wan_train_params(cfg: object) -> dict[str, object] | None:
     """EVERY required kwarg of ``fns.wan_train`` for a ``family: wan`` config; ``None`` otherwise.
 
+    W5 fence: a native-engine config refuses HERE (before any params build).
+
     The ``_h3_encode_params`` shape and the same burned-gate discipline (09-07 T3): read ONLY fields
     that exist on the loaded config, and read them HERE — bound to a local, before the dispatch —
     never inline inside the ``.spawn(`` expression.
@@ -1267,6 +1282,7 @@ def _wan_train_params(cfg: object) -> dict[str, object] | None:
     round with nothing new to keep in sync. train_kohya.py's literal ``wan21-lora`` is not carried —
     it would name every round's adapter identically.
     """
+    _refuse_wan_native_until_arms_land(cfg)
     if cfg.model.family != "wan":
         return None
     # Raises on every gap at once. Kept BEFORE the render below so a missing component surfaces as

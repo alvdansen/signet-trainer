@@ -50,6 +50,7 @@ from signet_trainer.config.validators import (
     H3_VISUAL_CONDITION_PIN,
     QWEN_EDIT_CONDITION_IMAGE_SIZE,
     QWEN_EDIT_LORA_TARGET_REGEX,
+    WAN_LORA_TARGET_REGEX,
     QWEN_EDIT_MAX_CONTROL_SLOTS,
     QWEN_EDIT_VAE_IMAGE_SIZE,
     assert_h3_frame_count_is_renderable,
@@ -141,7 +142,9 @@ _FAMILY_ONLY_MODEL_IDS: dict[str, frozenset[str]] = {
     # component — a Qwen-Image-Edit-2511 snapshot puts preprocessor_config.json in `processor/`,
     # NOT in `text_encoder/` — so composing its path from text_encoder_id raises
     # "Can't load image processor for .../text_encoder". Measured on a live A100 run.
-    "pipeline_root_id": frozenset({"h3", "qwen_edit", "qwen_image"}),
+    # wan added with the NATIVE engine (W5): the umT5 TOKENIZER is a pipeline-root component of
+    # a Wan2.1 diffusers snapshot (<root>/tokenizer/), same reasoning as qwen_edit's processor.
+    "pipeline_root_id": frozenset({"h3", "qwen_edit", "qwen_image", "wan"}),
 }
 
 
@@ -458,6 +461,17 @@ class ModelConfig(_Base):
         "ltx25_preprocess/ltx25_train (ltx25_gpu_image, LTX25_COMMIT_SHA) instead of "
         "preprocess/train. A non-default value under model.family != 'ltx' is refused by "
         "SignetConfig._cross_field_checks (lean field-split).",
+    )
+    wan_engine: Literal["musubi", "native"] = Field(
+        default="musubi",
+        description="Wan TRAINING-ENGINE discriminator, meaningful only when model.family == "
+        "'wan' (the ltx_generation shape, same reasoning). 'musubi' (default — every existing "
+        "config byte-identical) runs kohya-ss/musubi-tuner via the LOCKED transcription recipe: "
+        "lora.*/training.* are REFUSED there because the recipe overrides them. 'native' runs "
+        "signet's own loop (train/wan_step.py, sigma-uniform shift-free per the oracle's own "
+        "metadata) and READS lora.rank/alpha/dropout and the training block — the full knob "
+        "surface, which is the engine's reason to exist. A non-default value under "
+        "model.family != 'wan' is refused by _cross_field_checks (lean field-split).",
     )
     vae_id: str | None = Field(
         default=None,
@@ -2860,6 +2874,10 @@ class SignetConfig(_Base):
             # SAME transformer, SAME 14 leaves (METHOD §1) — measured 840 modules / 1680
             # tensors on base Qwen-Image by the Bruno prime, this regex's own arithmetic.
             return QWEN_EDIT_LORA_TARGET_REGEX
+        if self.model.family == "wan":
+            # NATIVE engine only — the musubi arm never calls this (its branch above returns
+            # before the write-back). The 10-Linears-per-block regex, oracle-bijection-proven.
+            return WAN_LORA_TARGET_REGEX
         return list(LTX_DEFAULT_LORA_TARGETS)
 
     #: ``training.*`` fields a wan config may legitimately set. ``max_steps`` is signet's own
@@ -2924,12 +2942,13 @@ class SignetConfig(_Base):
         # (rather than only exposing resolved_lora_targets()) is deliberate: modal/fns.py and
         # train/validate_gate.py read cfg.lora.target_modules directly, and an H3 run that silently
         # injected the LTX-shaped list would NOT fail loud — see the LoraConfig.target_modules note.
-        if self.model.family == "wan":
-            # ⛔ NO WRITE-BACK ON wan. signet does not own this loop: musubi builds the network
-            # itself (--network_module networks.lora_wan) and never reads lora.target_modules.
-            # Stamping resolved_lora_targets() here would write the LTX ATTENTION SUFFIX LIST
-            # (attn1.to_k, …) into the config that ships beside a lora_wan adapter — a provenance
-            # record asserting a target set that no part of the run ever used.
+        if self.model.family == "wan" and self.model.wan_engine == "musubi":
+            # ⛔ NO WRITE-BACK ON wan+musubi. signet does not own that loop: musubi builds the
+            # network itself (--network_module networks.lora_wan) and never reads
+            # lora.target_modules. Stamping resolved_lora_targets() here would write a target set
+            # into the config that ships beside a lora_wan adapter — a provenance record asserting
+            # a set no part of the run ever used. The NATIVE engine falls through to the generic
+            # write-back below and receives WAN_LORA_TARGET_REGEX (resolved_lora_targets).
             self._check_wan_recipe_overrides()
         elif self.lora.target_modules is None:
             self.lora.target_modules = self.resolved_lora_targets()
@@ -3028,6 +3047,15 @@ class SignetConfig(_Base):
                 f"model.ltx_generation is {self.model.ltx_generation!r} while model.family is "
                 f"{self.model.family!r}: ltx_generation is only meaningful under family 'ltx'. "
                 f"Remove it or set model.family: ltx."
+            )
+        # wan_engine REVERSE guard (lean field-split, the ltx_generation shape): a declared
+        # non-default engine under any other family would be silently ignored.
+        if self.model.family != "wan" and self.model.wan_engine != "musubi":
+            raise ValueError(
+                f"model.wan_engine is {self.model.wan_engine!r} while model.family is "
+                f"{self.model.family!r}: the engine discriminator is read only on family 'wan' "
+                f"(train/wan_step.py vs the musubi runner) and would be silently ignored here. "
+                f"Remove it or set model.family: wan."
             )
         # LTX-2.5 Stage 1 — split-layout fail-fast (moves a certain upstream ValueError off a
         # metered container, LTX25_UPSTREAM_DIFF.md §C: resolve_video_vae_path/
@@ -3545,6 +3573,30 @@ class SignetConfig(_Base):
             if self.qwen_image.max_packed_rows:
                 validate_qwen_edit_row_budget(layout.total, self.qwen_image.max_packed_rows)
         elif self.model.family == "wan":
+            # NATIVE-engine requirements first (W5): diffusers component DIRECTORIES + the
+            # pipeline root (tokenizer), the qwen_image shape — the musubi engine keeps its
+            # single-file ids untouched.
+            if self.model.wan_engine == "native":
+                missing_ids = [
+                    name
+                    for name in ("model_id", "vae_id", "text_encoder_id", "pipeline_root_id")
+                    if not getattr(self.model, name)
+                ]
+                if missing_ids:
+                    raise ValueError(
+                        f"model.wan_engine is 'native' but model.{missing_ids} are unset: the "
+                        f"native engine loads diffusers components under WEIGHTS_DIR "
+                        f"(transformer/vae/text_encoder dirs of a Wan2.1 diffusers snapshot) and "
+                        f"the umT5 TOKENIZER from the pipeline root (<root>/tokenizer/). Set all "
+                        f"four, e.g. pipeline_root_id: wan2.1-diffusers."
+                    )
+                if self.training.timestep_std != 1.0:
+                    raise ValueError(
+                        "training.timestep_std is non-default while wan_engine is 'native': the "
+                        "native wan step draws sigma UNIFORM on the 1/1000 grid (the oracle's own "
+                        "ss_timestep_sampling=sigma path, train/wan_step.py) and never reads "
+                        "FlowMatchingSchedule — the value would be silently ignored."
+                    )
             # Family #4 (slice A) FAMILY-EXACT geometry. musubi's law, not LTX's — 16-pixel
             # bucketing and N*4+1 clip lengths. The pre-screen already accepted this triple under
             # SOME law; this decides WHICH.

@@ -53,14 +53,11 @@ WAN_TEXT_DIM: int = 4096
 #: The fixed text sequence length the DiT re-pads to (``wan/configs/shared_config.py`` text_len).
 WAN_TEXT_LEN: int = 512
 
-#: The PEFT ``target_modules`` regex for the native wan LoRA — the 10 per-block Linears measured
-#: on ``WanTransformer3DModel`` (module docstring), and NOTHING outside ``blocks.`` (musubi's own
-#: exclusion regex drops patch/text/time embedders, norms and the head — ``lora_wan.py:36-37``).
-#: 40 blocks x 10 = 400 modules on t2v-14B, the oracle artifact's own count.
-WAN_LORA_TARGET_REGEX: str = (
-    r"blocks\.\d+\.(attn1|attn2)\.(to_q|to_k|to_v|to_out\.0)"
-    r"|blocks\.\d+\.ffn\.net\.(0\.proj|2)"
-)
+#: The PEFT ``target_modules`` regex — DECLARED in the torch-free config layer
+#: (``config/validators.py``) so ``resolved_lora_targets`` can return it at config load;
+#: re-exported here for the training-side consumers. See the validators docstring for the
+#: measurement provenance (10 Linears/block, oracle bijection).
+from signet_trainer.config.validators import WAN_LORA_TARGET_REGEX  # noqa: E402
 
 
 class WanStrategy:

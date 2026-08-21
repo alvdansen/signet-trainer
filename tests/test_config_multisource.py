@@ -273,6 +273,74 @@ def test_build_native_source_datasets_requires_a_resolvable_cache_identity() -> 
 # ==================================================================================================
 
 
+# ==================================================================================================
+# The wan ENGINE discriminator (W5) — musubi default byte-compat; native reads the knobs
+# ==================================================================================================
+
+
+def test_wan_engine_defaults_to_musubi_and_the_kaboom_example_is_untouched() -> None:
+    cfg = load_config(_EXAMPLE)
+    assert cfg.model.wan_engine == "musubi"
+    assert cfg.lora.target_modules is None, "musubi engine: NO write-back, ever"
+
+
+def test_musubi_engine_still_refuses_the_recipe_overridden_knobs() -> None:
+    payload = _wan_payload()
+    payload["lora"] = {"rank": 128, "alpha": 32}  # non-default: LoraConfig defaults are 64/64
+    with pytest.raises((ValidationError, ValueError), match="WAN_MUSUBI_RECIPE"):
+        SignetConfig.model_validate(payload)
+
+
+def _native_wan_payload(**model_overrides) -> dict:
+    payload = _wan_payload()
+    payload["model"] = {
+        **payload.get("model", {}),
+        "wan_engine": "native",
+        "model_id": "wan2.1-diffusers/transformer",
+        "vae_id": "wan2.1-diffusers/vae",
+        "text_encoder_id": "wan2.1-diffusers/text_encoder",
+        "pipeline_root_id": "wan2.1-diffusers",
+        **model_overrides,
+    }
+    return payload
+
+
+def test_native_engine_reads_the_lora_knobs_the_recipe_used_to_refuse() -> None:
+    """THE ENGINE'S REASON TO EXIST: rank/alpha are read (PEFT builds the network), and the
+    family default target set is the measured 10-Linears-per-block regex, written back so every
+    consumer sees it — the oracle-bijection-proven vocabulary."""
+    payload = _native_wan_payload()
+    payload["lora"] = {"rank": 128, "alpha": 32}  # NON-default, so acceptance is meaningful
+    cfg = SignetConfig.model_validate(payload)
+    assert cfg.lora.rank == 128 and cfg.lora.alpha == 32
+    from signet_trainer.config.validators import WAN_LORA_TARGET_REGEX  # noqa: PLC0415
+
+    assert cfg.lora.target_modules == WAN_LORA_TARGET_REGEX
+
+
+def test_native_engine_requires_the_diffusers_component_ids() -> None:
+    with pytest.raises((ValidationError, ValueError), match="pipeline_root_id"):
+        SignetConfig.model_validate(_native_wan_payload(pipeline_root_id=None))
+
+
+def test_native_engine_refuses_a_timestep_std_it_would_silently_ignore() -> None:
+    payload = _native_wan_payload()
+    payload.setdefault("training", {})["timestep_std"] = 0.5
+    with pytest.raises((ValidationError, ValueError), match="sigma UNIFORM"):
+        SignetConfig.model_validate(payload)
+
+
+def test_wan_engine_is_refused_on_any_other_family() -> None:
+    payload = {
+        "training_dims": [768, 512, 49],
+        "data": {"preprocessed_data_root": "/data"},
+        "training": {"max_steps": 100},
+        "model": {"wan_engine": "native"},
+    }
+    with pytest.raises((ValidationError, ValueError), match="silently ignored"):
+        SignetConfig.model_validate(payload)
+
+
 def test_wan_without_sources_is_refused_rather_than_derived_from_the_root() -> None:
     payload = _wan_payload()
     payload["data"].pop("sources")

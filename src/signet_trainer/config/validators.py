@@ -297,6 +297,18 @@ QWEN_EDIT_LORA_TARGET_REGEX = r"transformer_blocks\.\d+\.(" + "|".join(
     leaf.replace(".", r"\.") for leaf in QWEN_EDIT_LORA_LEAVES
 ) + r")"
 
+#: The native wan LoRA target regex — the 10 per-block Linears MEASURED on diffusers'
+#: ``WanTransformer3DModel`` (attn1/attn2 x to_q/to_k/to_v/to_out.0 + ffn.net.0.proj +
+#: ffn.net.2), mapping 1:1 onto musubi's 10 targeted Linears per ``WanAttentionBlock`` — 40
+#: blocks x 10 = the 400 modules the wan oracle artifact carries (bijection proven against the
+#: artifact header in tests/test_wan_export.py). Lives HERE (torch-free config layer) so
+#: ``resolved_lora_targets`` can return it at config load; ``conditioning/wan.py`` re-exports it.
+#: Engine-scoped: only ``wan_engine: native`` ever reads it — musubi builds its own network.
+WAN_LORA_TARGET_REGEX = (
+    r"blocks\.\d+\.(attn1|attn2)\.(to_q|to_k|to_v|to_out\.0)"
+    r"|blocks\.\d+\.ffn\.net\.(0\.proj|2)"
+)
+
 # D-10-REFPIN — the level a VISUAL conditioning row is pinned at, as a CONFIG DEFAULT.
 #
 # ⚠ H3's time convention is INVERTED (``t = 1 - sigma``; ``t = 1`` is CLEAN,
