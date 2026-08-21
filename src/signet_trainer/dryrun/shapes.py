@@ -1551,12 +1551,19 @@ def _wan_ok_banner(cfg: SignetConfig, manifest: WanDryrunManifest) -> str:
     )
     return (
         f"[signet-dryrun] OK — wan config valid, musubi dataset TOML rendered + parsed on CPU: "
-        f"family={cfg.model.family}, {manifest.blocks} [[datasets]] block(s) from "
+        f"family={cfg.model.family} (engine: {cfg.model.wan_engine}), {manifest.blocks} "
+        f"[[datasets]] block(s) from "
         f"{len(manifest.source_ids)} source(s) {list(manifest.source_ids)}, "
         f"{len(set(manifest.cache_roots))} distinct cache director(ies), priced view "
         f"[W={width}, H={height}, F={frames}] (the largest declared). No synthetic batch is built "
-        f"on this family — musubi owns the geometry and reads it from this TOML."
-        f"{warnings} Zero GPU, zero Modal spend."
+        f"on this family — "
+        + (
+            "musubi owns the geometry and reads it from this TOML."
+            if cfg.model.wan_engine == "musubi"
+            else "engine native buckets from the SAME per-source area budgets at encode "
+            "(prep/wan_encode; the TOML render above doubles as the manifest validity proof)."
+        )
+        + f"{warnings} Zero GPU, zero Modal spend."
     )
 
 

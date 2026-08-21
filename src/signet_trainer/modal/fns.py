@@ -8719,3 +8719,223 @@ def wan_train(
     )
     print(summary)
     return summary
+
+
+# ==================================================================================================
+# Family #4, ENGINE 'native' (W5) — signet's own wan loop on the h3 image (its diffusers SHA
+# carries the Wan classes; PyAV decodes; zero new dependencies). The musubi engine's arms above
+# are untouched — the engines share ONLY the config vocabulary and the cache-identity derivation.
+# ==================================================================================================
+
+
+@app.function(
+    gpu="A100-80GB",
+    image=h3_gpu_image,
+    volumes={**WEIGHTS_MOUNT, **DATASET_MOUNT},
+    secrets=[huggingface_secret],
+    memory=(80 * 1024, 200 * 1024),
+    timeout=TWENTY_FOUR_HOURS,
+)
+def wan_native_preprocess(
+    sources_plan: list,
+    vae_id: str,
+    text_encoder_id: str,
+    pipeline_root_id: str,
+    overwrite: bool,
+) -> str:
+    """Stage 1 (wan, engine: native) — the per-source musubi-bucketed encode. UNVALIDATED-ON-WEIGHTS.
+
+    prep/wan_encode.encode_wan_source per source: area-capped x16 buckets, nearest-linear-aspect
+    assignment, cover+center-crop, the transcribed window table (head decode cap included), Wan
+    2.1 per-channel latent normalization (the VAE's own declared stats ASSERTED against the
+    transcription before any encode), umT5 varlen text encoded once per clip. Payloads land in
+    the signet layout (latents/ + conditions/ pairs) under each source's OWN cache_root — exactly
+    what resolve_train_corpus mixes at train time. All five kwargs REQUIRED: a threading gap is a
+    TypeError at dispatch, before a container is allocated.
+    """
+    import torch  # noqa: PLC0415
+
+    from signet_trainer.models.wan_loader import (  # noqa: PLC0415
+        load_wan_text_encoder,
+        load_wan_tokenizer,
+        load_wan_vae,
+    )
+    from signet_trainer.prep.wan_encode import (  # noqa: PLC0415
+        assert_wan_vae_stats,
+        encode_wan_source,
+    )
+
+    device = "cuda"
+    vae = load_wan_vae(str(WEIGHTS_DIR / vae_id), device=device, dtype=torch.bfloat16)
+    assert_wan_vae_stats(vae)
+    text_encoder = load_wan_text_encoder(
+        str(WEIGHTS_DIR / text_encoder_id), device=device, dtype=torch.bfloat16
+    )
+    tokenizer = load_wan_tokenizer(str(WEIGHTS_DIR / pipeline_root_id))
+    print(
+        f"[wan_native_preprocess] components up (VAE stats parity-checked); "
+        f"{len(sources_plan)} source(s)."
+    )
+    rows = []
+    for src in sources_plan:
+        census = encode_wan_source(
+            source=src, vae=vae, text_encoder=text_encoder, tokenizer=tokenizer,
+            overwrite=overwrite,
+        )
+        rows.append(f"{src['id']}: {census}")
+        print(f"[wan_native_preprocess] source {src['id']!r}: {census} -> {src['cache_root']}")
+    dataset_vol.commit()
+    summary = "[wan_native_preprocess] done — " + "; ".join(rows)
+    print(summary)
+    return summary
+
+
+@app.function(
+    gpu="A100-80GB",
+    image=h3_gpu_image,
+    volumes={**WEIGHTS_MOUNT, **DATASET_MOUNT, **CHECKPOINTS_MOUNT},
+    secrets=[huggingface_secret, wandb_secret],
+    memory=(80 * 1024, 200 * 1024),
+    timeout=TWENTY_FOUR_HOURS,
+    # Same preemption contract as the other native train arms (in-dir resume + commit-per-save).
+    retries=modal.Retries(max_retries=10, initial_delay=60.0, backoff_coefficient=2.0),
+    single_use_containers=True,
+)
+def wan_native_train(config_yaml: str) -> None:
+    """Stage 2 (wan, engine: native) — the gated Wan 2.1 t2v-14B LoRA run on signet's own loop.
+
+    ⚠ UNVALIDATED-ON-WEIGHTS: no forward has run against live weights through this engine. The
+    ACCEPTANCE GATE is stronger than the qwen families' §7.4 read: reproduce the ORACLE loss
+    curve on the Kaboom cache (wan_reference/wan21_kaboom.safetensors is the trained reference;
+    seed 42) before any run is built on this engine. Dispatch only on Timothy's word.
+
+    The qwen_image_train cadence: resolve corpus -> arch gate on the loaded transformer ->
+    inject the oracle-bijection-proven adapter -> the wan step through the loop's seam -> and, at
+    completion, the musubi-format EXPORT beside the PEFT checkpoints (the ComfyUI-loadable
+    artifact, lora/wan_export's bijection-verified vocabulary).
+    """
+    import gc  # noqa: PLC0415
+
+    import torch  # noqa: PLC0415
+
+    from signet_trainer.conditioning.wan import WanStrategy  # noqa: PLC0415
+    from signet_trainer.config.load import load_config_from_text  # noqa: PLC0415
+    from signet_trainer.data.multisource import resolve_train_corpus  # noqa: PLC0415
+    from signet_trainer.lora.peft import build_lora_config, inject_lora  # noqa: PLC0415
+    from signet_trainer.lora.wan_export import convert_peft_to_musubi  # noqa: PLC0415
+    from signet_trainer.models.wan_loader import (  # noqa: PLC0415
+        load_wan_transformer,
+        run_wan_arch_gate,
+    )
+    from signet_trainer.train.checkpoint import CheckpointManager  # noqa: PLC0415
+    from signet_trainer.train.family_hooks import build_loop_hooks  # noqa: PLC0415
+    from signet_trainer.train.flow_match import FlowMatchingSchedule  # noqa: PLC0415
+    from signet_trainer.train.loop import (  # noqa: PLC0415
+        build_optimizer,
+        build_scheduler,
+        should_warm_start,
+        train_loop,
+    )
+
+    config = load_config_from_text(config_yaml)
+    if config.model.family != "wan" or config.model.wan_engine != "native":
+        raise RuntimeError(
+            f"[wan_native_train] model.family/wan_engine is "
+            f"{config.model.family!r}/{getattr(config.model, 'wan_engine', None)!r} — this stage "
+            f"is the NATIVE wan loop only. The musubi engine dispatches wan_train."
+        )
+
+    device = "cuda"
+    dataset, mixture_sampler = resolve_train_corpus(config, arm="wan_native_train")
+    print(
+        f"[wan_native_train] dataset: {len(dataset)} sample(s) "
+        f"(mixture={'ON' if mixture_sampler is not None else 'single-root'})."
+    )
+
+    transformer = load_wan_transformer(
+        str(WEIGHTS_DIR / config.model.model_id), device=device, dtype=torch.bfloat16
+    )
+    print(f"[wan_native_train] {run_wan_arch_gate(transformer)}")
+
+    lora_config = build_lora_config(
+        rank=config.lora.rank,
+        alpha=config.lora.alpha,
+        dropout=config.lora.dropout,
+        targets=config.resolved_lora_targets(),
+    )
+    model = inject_lora(
+        transformer, lora_config, gradient_checkpointing=config.training.gradient_checkpointing
+    )
+    del transformer
+    gc.collect()
+    trainable = [p for p in model.parameters() if p.requires_grad]
+    print(
+        f"[wan_native_train] injected the wan adapter — {len(trainable)} trainable tensor(s), "
+        f"{sum(p.numel() for p in trainable)} params, rank={config.lora.rank} "
+        f"alpha={config.lora.alpha} over the oracle-bijection target set (400 modules on 14B)."
+    )
+
+    strategy = WanStrategy(device=device, dtype=torch.bfloat16)
+    hooks = build_loop_hooks("wan", strategy=strategy, seed=config.training.seed)
+
+    ckpt_manager = CheckpointManager(
+        CHECKPOINTS_DIR / config.output_dir, keep_n=config.training.keep_checkpoints
+    )
+    if should_warm_start(ckpt_manager.find_latest() is not None, config.training.init_adapter_path):
+        from signet_trainer.lora.peft import load_adapter_into  # noqa: PLC0415
+
+        init_dir = CHECKPOINTS_DIR / config.training.init_adapter_path
+        load_adapter_into(model, init_dir)
+        print(f"[wan_native_train][warm-start] from {init_dir} (fresh optimizer, step 0).")
+
+    optimizer = build_optimizer(model, config)
+    scheduler = build_scheduler(optimizer, config, total_steps=config.training.max_steps)
+    final_step = train_loop(
+        model,
+        dataset,
+        optimizer,
+        scheduler,
+        # Signature compatibility; DELIBERATELY UNUSED by the wan step (the recorded divergence).
+        FlowMatchingSchedule(uniform_prob=config.training.uniform_prob),
+        ckpt_manager,
+        config,
+        checkpoints_vol,
+        step_fn=hooks.step_fn,
+        collate_fn=hooks.collate_fn,
+        sampler=mixture_sampler,
+    )
+    print(f"[wan_native_train] loop done — reached step {final_step}/{config.training.max_steps}.")
+
+    # The ComfyUI-loadable EXPORT — the musubi key vocabulary the ecosystem (and the oracle
+    # artifact) speaks, converted from the trained PEFT state and saved beside the checkpoints.
+    from safetensors.torch import save_file  # noqa: PLC0415
+
+    peft_state = {
+        k: v.detach().cpu()
+        for k, v in model.state_dict().items()
+        if ".lora_A." in k or ".lora_B." in k
+    }
+    musubi_state = convert_peft_to_musubi(peft_state, alpha=float(config.lora.alpha))
+    export_path = CHECKPOINTS_DIR / config.output_dir / "wan_native_comfy.safetensors"
+    export_path.parent.mkdir(parents=True, exist_ok=True)
+    save_file(
+        musubi_state,
+        str(export_path),
+        metadata={
+            "ss_network_dim": str(config.lora.rank),
+            "ss_network_alpha": str(float(config.lora.alpha)),
+            "signet_engine": "native",
+            "signet_timestep_sampling": "sigma",
+        },
+    )
+    print(
+        f"[wan_native_train] musubi-format export -> {export_path} "
+        f"({len(musubi_state)} tensors, the bijection-verified vocabulary)."
+    )
+
+    checkpoints_vol.commit()
+    print(
+        f"[wan_native_train] done — checkpoints + export committed under {config.output_dir}/ "
+        f"(commit-or-vanish). ⚠ ACCEPTANCE GATE: reproduce the oracle loss curve on the Kaboom "
+        f"cache before building on this engine."
+    )

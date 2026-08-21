@@ -53,11 +53,19 @@ _SOURCES_OPT_IN = {
     # W4b — the LTX sources config: the Kaboom two-views-plus-stills shape with pre-cut
     # extraction windows through the CANONICAL encoder, per source.
     "ltx_multisource.example.yaml",
+    # W5 — the native-engine wan config: the Kaboom corpus with the knobs open (rank/alpha/lr
+    # readable), per-source native encode + mixture train, musubi-format export.
+    "wan21_native.example.yaml",
 }
 
 #: The wan subset of the opt-in set — the configs the musubi RUNNER consumes. Pinned separately
 #: since W4, when the declaring set stopped being wan-only.
-_WAN_SOURCES = {"wan21_kaboom.example.yaml", "wan21_kaboom_smoke.yaml"}
+_WAN_SOURCES = {
+    "wan21_kaboom.example.yaml",
+    "wan21_kaboom_smoke.yaml",
+    # engine: native — family wan, so it belongs to the family fence pin too.
+    "wan21_native.example.yaml",
+}
 
 
 # ==================================================================================================

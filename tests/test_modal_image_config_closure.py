@@ -298,7 +298,10 @@ def test_the_real_config_loading_stages_are_all_still_detected() -> None:
     assert detected == {
         "download_image": ["backup_sync", "restore"],
         "gpu_image": ["fuse", "sample", "train"],
-        "h3_gpu_image": ["h3_sample", "h3_train"],
+        # wan_native_train joined 2026-08-21 (W5): the NATIVE wan engine re-parses its config
+        # in-container on the h3 image (which carries pydantic>=2 — unlike wan_musubi_image,
+        # whose wan_train stays deliberately absent below for exactly that reason).
+        "h3_gpu_image": ["h3_sample", "h3_train", "wan_native_train"],
         "ltx25_gpu_image": ["ltx25_train"],
         "qwen_gpu_image": ["qwen_edit_sample", "qwen_edit_train", "qwen_image_train"],
     }, detected

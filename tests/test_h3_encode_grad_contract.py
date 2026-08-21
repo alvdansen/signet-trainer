@@ -492,6 +492,19 @@ _FORWARD_SITE_REGISTRY: dict[tuple[str, str, str, str | None], tuple[str, str]] 
         "the native wan per-step DiT forward (W5) - a graph is REQUIRED; the velocity loss "
         "backpropagates through it into the PEFT adapters.",
     ),
+    ("prep/wan_encode.py", "_encode_pixels", "vae", "encode"): (
+        _GRAD_FREE_REQUIRED,
+        "the Wan VAE encode (native engine, W5) - D-10-DEF-10's chokepoint class, wrapped "
+        "in torch.no_grad at the site.",
+    ),
+    ("prep/wan_encode.py", "_encode_caption", "text_encoder", None): (
+        _GRAD_FREE_REQUIRED,
+        "the umT5 forward (native wan text cache) - wrapped in torch.no_grad at the site.",
+    ),
+    ("prep/wan_encode.py", "_encode_caption", "tokenizer", None): (
+        _NOT_A_MODEL_FORWARD,
+        "umT5 tokenization only - no model weights.",
+    ),
     ("modal/fns.py", "_ltx_sources_preprocess", "preprocess_dataset_fn", None): (
         _GRAD_FREE_VIA_CALLER,
         "the CANONICAL ltx-trainer preprocess_dataset dispatched per source (W4b) - the same "

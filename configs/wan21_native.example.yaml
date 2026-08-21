@@ -1,0 +1,88 @@
+# Wan 2.1 t2v-14B on signet's NATIVE engine (W5) — the Kaboom corpus with the knobs OPEN.
+#
+# ⚠ UNVALIDATED-ON-WEIGHTS. The engine's ACCEPTANCE GATE is the oracle loss-curve reproduction on
+# the Kaboom cache (wan_reference/wan21_kaboom.safetensors trained the SAME corpus on musubi at
+# rank 32 / alpha 1 / seed 42) — dispatch only on Timothy's word.
+#
+# WHAT THE ENGINE CHANGES: wan_engine: native runs signet's own loop (train/wan_step.py —
+# sigma-uniform SHIFT-FREE, the path the oracle's own metadata records) and READS lora.* and the
+# training block, which the musubi transcription deliberately refuses (its recipe is LOCKED).
+# rank/alpha/lr/optimizer are yours again. The adapter trains as PEFT and ALSO exports in the
+# musubi/ComfyUI key vocabulary (bijection-proven against the oracle artifact's own 400 names).
+#
+#   --mode preprocess : per-source musubi-bucketed encode (windows, cover-crop, Wan per-channel
+#                       latent normalization parity-checked against the transcription, umT5
+#                       varlen; text encoded once per clip) into each source's cache_root.
+#   --mode train      : mixture over the caches (num_repeats = MIXTURE proportion of the fixed
+#                       step budget), the 400-module adapter, checkpoints + wan_native_comfy
+#                       export under output_dir.
+#
+# Geometry laws are musubi's (SourceSpec): 16-px area budgets, N*4+1 clip lengths.
+training_dims: [1280, 720, 21]
+
+data:
+  preprocessed_data_root: /dataset/.precomputed_wan_native
+  num_dataloader_workers: 2
+  batch_size: 1
+  sources:
+    - id: appearance
+      kind: video
+      directory: /dataset/Kaboom/Videos
+      resolution: [1280, 720]
+      extraction: head
+      target_frames: [1, 21]
+    - id: motion
+      kind: video
+      directory: /dataset/Kaboom/Videos    # the SAME corpus, its own cache identity
+      resolution: [640, 352]
+      extraction: uniform
+      target_frames: [45]
+      frame_sample: 2
+    - id: stills
+      kind: image
+      directory: /dataset/Kaboom/Images
+      resolution: [1024, 1024]
+      extraction: image
+
+lora:
+  # THE OPEN KNOBS — the engine's reason to exist. The oracle trained rank 32 (alpha 1, musubi's
+  # own default, scale 1/32); rank == alpha keeps PEFT scale 1.0, the only regime the house has
+  # measured. For the ORACLE-PARITY acceptance run set rank: 32, alpha: 1.
+  rank: 32
+  alpha: 32
+  dropout: 0.0
+  # target_modules OMITTED — the family default is the measured 10-Linears-per-block regex
+  # (400 modules on 14B, the oracle artifact's own count).
+
+training:
+  max_steps: 1600            # signet is STEP-driven; the oracle's 16 epochs ≈ its bucket-batch count
+  learning_rate: 2.0e-4      # the transcription recipe's own value, now a knob rather than a law
+  weight_decay: 0.01
+  optimizer: adamw8bit
+  betas: [0.9, 0.999]
+  eps: 1.0e-8
+  max_grad_norm: 1.0
+  gradient_accumulation_steps: 1
+  scheduler: constant
+  warmup_steps: 0
+  checkpoint_every: 200
+  mixed_precision: bf16
+  gradient_checkpointing: true
+  seed: 42
+
+model:
+  family: wan
+  wan_engine: native
+  # Diffusers component DIRECTORIES of a Wan2.1-T2V-14B-Diffusers snapshot under WEIGHTS_DIR —
+  # NOT the musubi engine's single-file ids. The tokenizer is a pipeline-root component.
+  pipeline_root_id: wan2.1-diffusers
+  model_id: wan2.1-diffusers/transformer
+  vae_id: wan2.1-diffusers/vae
+  text_encoder_id: wan2.1-diffusers/text_encoder
+
+modal:
+  hourly_rate_usd: 1.64      # [ASSUMED] A100-80GB $/hr — modal/cost.py's own annotation
+  est_hours: 6.0             # ⚠ DECLARED, NOT MEASURED — no native-wan steps/hour figure exists
+  cost_guardrail_usd: 50.0
+
+seed: 42

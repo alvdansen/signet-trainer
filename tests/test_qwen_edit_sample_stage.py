@@ -39,7 +39,15 @@ def _sample_stage_code() -> str:
     """The EXECUTABLE body of ``qwen_edit_sample`` — decorator excluded, prose stripped."""
     src = _FNS.read_text(encoding="utf-8")
     start = src.index("def qwen_edit_sample(")
-    return _strip_comments_and_docstrings(src[start:])
+    tail = src[start:]
+    # Bound the slice at the NEXT decorated stage: the old to-EOF slice silently scanned every
+    # function that happened to sit after this one (it held only by file-ordering luck, and W5's
+    # appended wan-native arms broke the luck — their ordinary warm-start find_latest tripped a
+    # pin about THIS stage).
+    end = tail.find("\n@app.function(")
+    if end != -1:
+        tail = tail[:end]
+    return _strip_comments_and_docstrings(tail)
 
 
 def _held_out(**overrides):

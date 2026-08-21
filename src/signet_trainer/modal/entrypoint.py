@@ -874,19 +874,6 @@ def _qwen_image_encode_params(cfg: object) -> dict[str, object] | None:
     }
 
 
-def _refuse_wan_native_until_arms_land(cfg: object) -> None:
-    """W5 fence: the native-engine CONFIG surface is live (schema, step, hooks, export) but the
-    Modal arms (wan-native preprocess/train on h3_gpu_image) land in the next commits — until
-    then a native dispatch would route into the MUSUBI runner arms with diffusers-directory ids,
-    failing deep in a metered container. Refuse at the gate instead."""
-    if getattr(cfg.model, "family", None) == "wan" and getattr(cfg.model, "wan_engine", "musubi") == "native":
-        raise SystemExit(
-            "[signet-entrypoint] model.wan_engine: native — the native wan Modal arms are not "
-            "wired yet (train/wan_step.py + conditioning/wan.py are; the dispatch is W5c). "
-            "Nothing was spent. Use wan_engine: musubi, or wait for the native arms."
-        )
-
-
 def _ltx_sources_plan(cfg: object) -> list | None:
     """The per-source plan for the LTX preprocess arms (W4b), or None for the manifest path.
 
@@ -1258,7 +1245,6 @@ def _wan_refuse_on_gaps(cfg: object, *, mode: str) -> None:
 def _wan_train_params(cfg: object) -> dict[str, object] | None:
     """EVERY required kwarg of ``fns.wan_train`` for a ``family: wan`` config; ``None`` otherwise.
 
-    W5 fence: a native-engine config refuses HERE (before any params build).
 
     The ``_h3_encode_params`` shape and the same burned-gate discipline (09-07 T3): read ONLY fields
     that exist on the loaded config, and read them HERE — bound to a local, before the dispatch —
@@ -1282,7 +1268,6 @@ def _wan_train_params(cfg: object) -> dict[str, object] | None:
     round with nothing new to keep in sync. train_kohya.py's literal ``wan21-lora`` is not carried —
     it would name every round's adapter identically.
     """
-    _refuse_wan_native_until_arms_land(cfg)
     if cfg.model.family != "wan":
         return None
     # Raises on every gap at once. Kept BEFORE the render below so a missing component surfaces as
@@ -1533,7 +1518,9 @@ def main(config: str, approve: bool = False, mode: str = "train") -> None:
     # The guardrail, the printed line and the harness ledger (training-run SKILL projected_usd) all
     # carry the worst-case ceiling now. CPU arms (fuse/restore/backup_sync) carry no retries today
     # (lives resolves to 1), so their print is unchanged in value — only in provenance.
-    lives = ARM_MAX_RETRIES[resolve_arm(mode, cfg.model.family)] + 1
+    lives = ARM_MAX_RETRIES[
+        resolve_arm(mode, cfg.model.family, wan_engine=getattr(cfg.model, "wan_engine", "musubi"))
+    ] + 1
     cpu_only_mode = mode in ("fuse", "restore", "backup")
     if cpu_only_mode:
         decision = guardrail_check(
@@ -1662,8 +1649,19 @@ def main(config: str, approve: bool = False, mode: str = "train") -> None:
     # the manifest is fine), that blanket protection is gone and this fence replaces it. Placed
     # after ``_require_approval`` for consistency with the qwen gap refusals: MODL-02 is untouched
     # either way, and ``_wan_refuse_on_gaps`` always raises on a non-train mode (gap 1).
-    if cfg.model.family == "wan" and mode != _WAN_SUPPORTED_MODE:
-        _wan_refuse_on_gaps(cfg, mode=mode)
+    if cfg.model.family == "wan":
+        if cfg.model.wan_engine == "native":
+            # The NATIVE engine serves train + preprocess (its encode is signet-owned, unlike
+            # musubi's in-train caching). Everything else has no wan arm on either engine.
+            if mode not in ("train", "preprocess"):
+                raise SystemExit(
+                    f"[signet-entrypoint] --mode {mode!r} has no wan arm (engine: native serves "
+                    f"'train' and 'preprocess'). 'sample' has no Wan inference path anywhere in "
+                    f"this repo; fuse/restore/backup are keyed to signet checkpoint layouts. "
+                    f"Aborting AFTER the approval pause, BEFORE any dispatch: nothing was spent."
+                )
+        elif mode != _WAN_SUPPORTED_MODE:
+            _wan_refuse_on_gaps(cfg, mode=mode)
 
     # Family #5 fence: the sample/render arm is DEFERRED by scope ruling (the band is read through
     # the proven local diffusers path meanwhile). Same position and shape as the wan fence: after
@@ -1908,6 +1906,35 @@ def main(config: str, approve: bool = False, mode: str = "train") -> None:
             ledger_path=ledger_path,
             est_usd=decision.est_usd,
         )
+    elif mode == "preprocess" and cfg.model.family == "wan":
+        # ENGINE 'native' only — the fence above already refused musubi-preprocess (musubi's two
+        # cache passes run INSIDE wan_train). Per-source encode plan = the SAME generic source
+        # vocabulary the LTX arms thread (_ltx_sources_plan reads no family-specific field).
+        from signet_trainer.modal.fns import wan_native_preprocess
+
+        wan_native_pre_timeout_s = int(cfg.modal.est_hours * cfg.modal.timeout_margin * 3600)
+        print(
+            "[signet-entrypoint] APPROVED — config valid, dry-run passed, cost within guardrail. "
+            "Dispatching wan_native_preprocess.spawn() (gated, family: wan, engine: native): "
+            "per-source musubi-bucketed encode (windows, cover-crop, Wan per-channel latent "
+            "stats parity-checked, umT5 varlen) into each source's OWN cache_root. ⚠ "
+            "UNVALIDATED-ON-WEIGHTS — the engine's acceptance gate is the oracle loss-curve "
+            "reproduction on the Kaboom cache."
+        )
+        fc = wan_native_preprocess.with_options(timeout=wan_native_pre_timeout_s).spawn(
+            sources_plan=_ltx_sources_plan(cfg),
+            vae_id=cfg.model.vae_id,
+            text_encoder_id=cfg.model.text_encoder_id,
+            pipeline_root_id=cfg.model.pipeline_root_id,
+            overwrite=cfg.data.preprocess_overwrite,
+        )
+        _watch_dispatch(
+            fc,
+            cfg.modal.dispatch_watch_seconds,
+            "wan_native_preprocess",
+            ledger_path=ledger_path,
+            est_usd=decision.est_usd,
+        )
     elif mode == "preprocess":
         # Phase-8 canonical pre-encode as a first-class GATED mode (D-8-PREPROC) — retires the
         # hardcoded hourly-rate drift in the throwaway scripts/_encode_demo*.py by routing the
@@ -2115,8 +2142,32 @@ def main(config: str, approve: bool = False, mode: str = "train") -> None:
             ledger_path=ledger_path,
             est_usd=decision.est_usd,
         )
+    elif cfg.model.family == "wan" and cfg.model.wan_engine == "native":
+        # ENGINE 'native' (W5): signet's own loop — config BY VALUE (the h3 image carries
+        # pydantic>=2, unlike wan_musubi_image, so this stage CAN re-parse its config
+        # in-container like every other native arm).
+        from signet_trainer.modal.fns import wan_native_train
+
+        wan_native_train_timeout_s = int(cfg.modal.est_hours * cfg.modal.timeout_margin * 3600)
+        print(
+            "[signet-entrypoint] APPROVED — config valid, dry-run passed, cost within guardrail. "
+            "Dispatching wan_native_train.spawn() (gated, family: wan, engine: native): the "
+            "sigma-uniform shift-free step over the oracle-bijection 400-module adapter; "
+            "checkpoints + the musubi-format ComfyUI export commit under <output_dir>/.\n"
+            "[signet-entrypoint] ⚠ ACCEPTANCE GATE: this engine is UNVALIDATED-ON-WEIGHTS — "
+            "reproduce the oracle loss curve on the Kaboom cache "
+            "(wan_reference/wan21_kaboom.safetensors, seed 42) before building on it."
+        )
+        fc = wan_native_train.with_options(timeout=wan_native_train_timeout_s).spawn(config_text)
+        _watch_dispatch(
+            fc,
+            cfg.modal.dispatch_watch_seconds,
+            "wan_native_train",
+            ledger_path=ledger_path,
+            est_usd=decision.est_usd,
+        )
     elif cfg.model.family == "wan":
-        # Family #4's ONLY arm, inside the DEFAULT ``train`` mode. Routed by family, not by a
+        # Family #4's MUSUBI arm, inside the DEFAULT ``train`` mode. Routed by family, not by a
         # seventh --mode value — six dispatches, one gate, one ledger, unchanged.
         #
         # ⛔ ``.spawn(**wan_params)``, NOT ``.spawn(config_text)``, and the difference is forced

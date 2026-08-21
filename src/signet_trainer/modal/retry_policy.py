@@ -36,13 +36,18 @@ ARM_MAX_RETRIES: dict[str, int] = {
     # wan_train carries NO retries, DELIBERATELY (fns.py's own decorator comment): musubi's resume
     # semantics are unverified here, so a retry over an unverified resume is not a safety feature.
     "wan_train": 0,
+    # The NATIVE engine's arms (W5): the preprocess is a plain resumable encode (0, like every
+    # other preprocess); the train rides signet's own in-dir-resume + commit-per-save contract
+    # (10, like every other native train).
+    "wan_native_preprocess": 0,
+    "wan_native_train": 10,
     "fuse": 0,
     "restore": 0,
     "backup_sync": 0,
 }
 
 
-def resolve_arm(mode: str, family: str) -> str:
+def resolve_arm(mode: str, family: str, *, wan_engine: str = "musubi") -> str:
     """The ``@app.function`` NAME the entrypoint dispatches for ``(mode, family)``.
 
     Mirrors the entrypoint's dispatch ladder exactly: ``fuse`` / ``restore`` / ``backup`` route to
@@ -60,9 +65,13 @@ def resolve_arm(mode: str, family: str) -> str:
     if mode == "backup":
         return "backup_sync"
     if family == "wan":
-        # wan serves exactly one supported dispatch (mode == "train" -> wan_train); every other mode
-        # is refused before any spawn, but the cost print above that refusal still needs a priceable
-        # arm to resolve, so every wan mode maps to the one arm this family ever dispatches.
+        if wan_engine == "native":
+            # The native engine serves train + preprocess; other modes are refused pre-spawn but
+            # the cost print still needs a priceable name (the wan-shape reason).
+            return "wan_native_preprocess" if mode == "preprocess" else "wan_native_train"
+        # musubi serves exactly one supported dispatch (mode == "train" -> wan_train); every other
+        # mode is refused before any spawn, but the cost print above that refusal still needs a
+        # priceable arm to resolve, so every musubi-wan mode maps to the one arm it dispatches.
         return "wan_train"
     if mode in ("sample", "preprocess"):
         if family == "h3":
