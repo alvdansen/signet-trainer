@@ -525,7 +525,7 @@ def train(config_yaml: str) -> None:
         f"bitsandbytes={getattr(bnb, '__version__', '?')} wandb={wandb.__version__}"
     )
 
-    from signet_trainer.data.precomputed import PrecomputedDataset  # noqa: PLC0415
+    from signet_trainer.data.multisource import resolve_train_corpus  # noqa: PLC0415
     from signet_trainer.config.load import load_config_from_text  # noqa: PLC0415
     from signet_trainer.lora.peft import (  # noqa: PLC0415
         P1_FF_LORA_TARGETS,
@@ -841,10 +841,8 @@ def train(config_yaml: str) -> None:
             name: _PRECOMPUTED_SOURCE_OUTPUT_KEYS[name]
             for name in _ic_strategy.get_data_sources()
         }
-        dataset = PrecomputedDataset(
-            config.data.preprocessed_data_root,
-            data_sources=data_sources,
-            strict=config.data.strict_precomputed_pairing,
+        dataset, mixture_sampler = resolve_train_corpus(
+            config, data_sources=data_sources, arm="train"
         )
 
         # PREFLIGHT (SC#2 / T-07-09-01): assert the paired (reference, target) latents are
@@ -893,10 +891,8 @@ def train(config_yaml: str) -> None:
             "InpaintStrategy.get_data_sources() and the fns.py data_sources map have diverged — "
             f"{list(_inp_strategy.get_data_sources())} vs {list(data_sources)}."
         )
-        dataset = PrecomputedDataset(
-            config.data.preprocessed_data_root,
-            data_sources=data_sources,
-            strict=config.data.strict_precomputed_pairing,
+        dataset, mixture_sampler = resolve_train_corpus(
+            config, data_sources=data_sources, arm="train"
         )
 
         # PREFLIGHT (mirrors the ic_lora paired-reference probe): the encoded mask's latent grid
@@ -936,10 +932,8 @@ def train(config_yaml: str) -> None:
             name: _PRECOMPUTED_SOURCE_OUTPUT_KEYS[name]
             for name in _a2v_strategy.get_data_sources()
         }
-        dataset = PrecomputedDataset(
-            config.data.preprocessed_data_root,
-            data_sources=data_sources,
-            strict=config.data.strict_precomputed_pairing,
+        dataset, mixture_sampler = resolve_train_corpus(
+            config, data_sources=data_sources, arm="train"
         )
 
         # PREFLIGHT (mirrors the ic_lora / inpaint probes): the audio-latent source must exist and
@@ -958,10 +952,7 @@ def train(config_yaml: str) -> None:
             "audio tokens at timestep 0, excluded from the loss)."
         )
     else:
-        dataset = PrecomputedDataset(
-            config.data.preprocessed_data_root,
-            strict=config.data.strict_precomputed_pairing,
-        )
+        dataset, mixture_sampler = resolve_train_corpus(config, arm="train")
 
     # ── (7b) IC-LoRA frozen-adapter stacking (D-7-FREEZE) — stack + freeze BEFORE the optimizer ──
     # If a frozen adapter is configured, load it alongside the trainable "default" adapter, activate
@@ -1047,6 +1038,7 @@ def train(config_yaml: str) -> None:
         config,
         checkpoints_vol,  # commit-per-save: a preemption can't vanish an uncommitted checkpoint.
         on_checkpoint=_in_loop_sample,  # OFFL-02 mid-run in-loop sample at every checkpoint boundary.
+        sampler=mixture_sampler,
     )
     print(
         f"[train] done — reached step {final_step}/{config.training.max_steps}; final checkpoint "
@@ -1120,7 +1112,7 @@ def ltx25_train(config_yaml: str) -> None:
     from signet_trainer.config.load import load_config_from_text  # noqa: PLC0415
     from signet_trainer.config.mode_gate import validate_mode_config  # noqa: PLC0415
     from signet_trainer.data.cache_provenance import assert_cache_provenance  # noqa: PLC0415
-    from signet_trainer.data.precomputed import PrecomputedDataset  # noqa: PLC0415
+    from signet_trainer.data.multisource import resolve_train_corpus  # noqa: PLC0415
     from signet_trainer.lora.peft import (  # noqa: PLC0415
         P1_FF_LORA_TARGETS,
         build_lora_config,
@@ -1220,10 +1212,7 @@ def ltx25_train(config_yaml: str) -> None:
     )
 
     # ── (6) the loop-pure dataset over the precomputed latents ────────────────────────────────────
-    dataset = PrecomputedDataset(
-        config.data.preprocessed_data_root,
-        strict=config.data.strict_precomputed_pairing,
-    )
+    dataset, mixture_sampler = resolve_train_corpus(config, arm="ltx25_train")
 
     # ── (7) checkpoint manager + chained warm-restart cold-start branch ───────────────────────────
     ckpt_manager = CheckpointManager(
@@ -1255,6 +1244,7 @@ def ltx25_train(config_yaml: str) -> None:
         config,
         checkpoints_vol,
         on_checkpoint=None,  # no in-loop sampler (deviation #3) — nothing to fire on checkpoint.
+        sampler=mixture_sampler,
     )
     print(
         f"[ltx25_train] done — reached step {final_step}/{config.training.max_steps}; final "
@@ -5168,7 +5158,7 @@ def h3_train(config_yaml: str) -> None:
     from signet_trainer.conditioning.h3_packing import make_h3_position_ids_fn  # noqa: PLC0415
     from signet_trainer.conditioning.h3_ref import H3RefStrategy  # noqa: PLC0415
     from signet_trainer.config.load import load_config_from_text  # noqa: PLC0415
-    from signet_trainer.data.precomputed import PrecomputedDataset  # noqa: PLC0415
+    from signet_trainer.data.multisource import resolve_train_corpus  # noqa: PLC0415
     from signet_trainer.lora.peft import build_lora_config, inject_lora  # noqa: PLC0415
     from signet_trainer.models.h3_loader import (  # noqa: PLC0415
         EXPECTED_H3_AUDIO_IN_CHANNELS,
@@ -5295,10 +5285,8 @@ def h3_train(config_yaml: str) -> None:
             references_per_sample=config.h3.references_per_sample
         ).get_data_sources()
     }
-    dataset = PrecomputedDataset(
-        config.data.preprocessed_data_root,
-        data_sources=data_sources,
-        strict=config.data.strict_precomputed_pairing,
+    dataset, mixture_sampler = resolve_train_corpus(
+        config, data_sources=data_sources, arm="h3_train"
     )
 
     # ── (3) CPU PREFLIGHT — one real batch build BEFORE the 61.7 GiB load ───────────────────────
@@ -5435,6 +5423,7 @@ def h3_train(config_yaml: str) -> None:
         # bs=1 is LOCKED; take the sample through untouched so the reference payload's list of
         # per-slot dicts (strings + differently-shaped tensors) is not restructured by collation.
         collate_fn=lambda samples: samples[0],
+        sampler=mixture_sampler,
     )
     print(f"[h3_train] loop done — reached step {final_step}/{config.training.max_steps}.")
 
@@ -5998,6 +5987,13 @@ def h3_sample(config_yaml: str) -> None:
             config.h3.gpu_usable_gib, config.h3.resident_gib, config.h3.mib_per_packed_row
         ),
     )
+    if config.data.sources is not None:
+        raise RuntimeError(
+            "[h3_sample] data.sources is declared but the sample arm reads ONE precomputed root "
+            "for its fixed render batch — multi-source is a TRAIN-stage mixture "
+            "(data/multisource.resolve_train_corpus). Point data.preprocessed_data_root at the "
+            "corpus to render from, without sources."
+        )
     dataset = PrecomputedDataset(
         config.data.preprocessed_data_root,
         data_sources={
@@ -7094,7 +7090,7 @@ def qwen_edit_train(config_yaml: str) -> None:
         qwen_edit_image_rows,
     )
     from signet_trainer.config.load import load_config_from_text  # noqa: PLC0415
-    from signet_trainer.data.precomputed import PrecomputedDataset  # noqa: PLC0415
+    from signet_trainer.data.multisource import resolve_train_corpus  # noqa: PLC0415
     from signet_trainer.lora.peft import build_lora_config, inject_lora  # noqa: PLC0415
     from signet_trainer.models.qwen_edit_loader import quantize_qwen_edit  # noqa: PLC0415
     from signet_trainer.train.checkpoint import CheckpointManager  # noqa: PLC0415
@@ -7126,10 +7122,8 @@ def qwen_edit_train(config_yaml: str) -> None:
     # come from the module-level tuple rather than from a constructed strategy: constructing one just
     # to read a constant would make the source list depend on the constructor's own defaults.
     data_sources = {name: _PRECOMPUTED_SOURCE_OUTPUT_KEYS[name] for name in QWEN_EDIT_DATA_SOURCES}
-    dataset = PrecomputedDataset(
-        config.data.preprocessed_data_root,
-        data_sources=data_sources,
-        strict=config.data.strict_precomputed_pairing,
+    dataset, mixture_sampler = resolve_train_corpus(
+        config, data_sources=data_sources, arm=f"{config.model.family}_train"
     )
     print(
         f"[qwen_edit_train] dataset: {len(dataset)} sample(s) from "
@@ -7253,6 +7247,7 @@ def qwen_edit_train(config_yaml: str) -> None:
         checkpoints_vol,  # commit-per-save: a preemption cannot vanish an uncommitted checkpoint.
         step_fn=hooks.step_fn,
         collate_fn=hooks.collate_fn,
+        sampler=mixture_sampler,
     )
     print(f"[qwen_edit_train] loop done — reached step {final_step}/{config.training.max_steps}.")
 
@@ -7509,7 +7504,7 @@ def qwen_image_train(config_yaml: str) -> None:
         QwenImageStrategy,
     )
     from signet_trainer.config.load import load_config_from_text  # noqa: PLC0415
-    from signet_trainer.data.precomputed import PrecomputedDataset  # noqa: PLC0415
+    from signet_trainer.data.multisource import resolve_train_corpus  # noqa: PLC0415
     from signet_trainer.lora.peft import build_lora_config, inject_lora  # noqa: PLC0415
     from signet_trainer.models.qwen_edit_loader import quantize_qwen_edit  # noqa: PLC0415
     from signet_trainer.prep.qwen_image_encode import (  # noqa: PLC0415
@@ -7540,10 +7535,8 @@ def qwen_image_train(config_yaml: str) -> None:
     data_sources = {
         name: _PRECOMPUTED_SOURCE_OUTPUT_KEYS[name] for name in QWEN_IMAGE_DATA_SOURCES
     }
-    dataset = PrecomputedDataset(
-        config.data.preprocessed_data_root,
-        data_sources=data_sources,
-        strict=config.data.strict_precomputed_pairing,
+    dataset, mixture_sampler = resolve_train_corpus(
+        config, data_sources=data_sources, arm=f"{config.model.family}_train"
     )
     print(
         f"[qwen_image_train] dataset: {len(dataset)} sample(s) from "
@@ -7652,6 +7645,7 @@ def qwen_image_train(config_yaml: str) -> None:
         checkpoints_vol,
         step_fn=hooks.step_fn,
         collate_fn=hooks.collate_fn,
+        sampler=mixture_sampler,
     )
     print(f"[qwen_image_train] loop done — reached step {final_step}/{config.training.max_steps}.")
 

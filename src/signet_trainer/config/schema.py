@@ -147,8 +147,8 @@ _FAMILY_ONLY_MODEL_IDS: dict[str, frozenset[str]] = {
 
 #: The ``DataConfig`` fields that render into musubi's ``[general]`` table and are read ONLY on
 #: ``model.family == "wan"``. Named once so the reverse guard and the renderer's kwargs cannot drift
-#: apart; ``sources`` is NOT in here because it is guarded separately, with its own message naming
-#: the symbol that would land native support.
+#: apart; ``sources`` is NOT in here because it is guarded separately — honoured by the wan
+#: RUNNER and, on native families, by the train-stage mixture (data/multisource).
 _MUSUBI_GENERAL_FIELDS: tuple[str, ...] = (
     "caption_extension",
     "enable_bucket",
@@ -175,9 +175,11 @@ class DataConfig(_Base):
     single-source form, and ``None`` is its default. That shape is the whole additive guarantee: the
     byte-identical path for the 18 pre-existing configs is the ABSENCE of the key, not a
     one-element list that happens to render the same — an absent key cannot regress, and a
-    re-expressed one can. ``sources`` is honoured ONLY by ``model.family: wan``; every native family
-    refuses it at config load (``SignetConfig._cross_field_checks``, naming
-    ``data/multisource.build_native_source_datasets``).
+    re-expressed one can. ``sources`` is honoured by ``model.family: wan`` (the musubi runner)
+    and, on native families, by the TRAIN-stage mixture
+    (``data/multisource.resolve_train_corpus``) — where the native arm of
+    ``SignetConfig._cross_field_checks`` admits only what that consumer honours end-to-end
+    (kind: image; the video vocabulary is preprocess-stage and refused with the boundary named).
     """
 
     preprocessed_data_root: str = Field(
@@ -213,11 +215,12 @@ class DataConfig(_Base):
     )
     sources: list[SourceSpec] | None = Field(
         default=None,
-        description="[wan] The training set as a LIST of (corpus, geometry, sampling policy, repeat "
+        description="The training set as a LIST of (corpus, geometry, sampling policy, repeat "
         "weight, cache identity) tuples — the resolution-vs-temporal-extent trade inside one run. "
         "None (the default) means 'behave exactly as today' and is what every pre-existing config "
-        "carries. Refused on family ltx/h3/qwen_edit: nothing native consumes a source list "
-        "(data/multisource.build_native_source_datasets names what would land it).",
+        "carries. On family wan the musubi runner renders it as [[datasets]]; on native families "
+        "the train stage mixes per-source caches (data/multisource.resolve_train_corpus; "
+        "kind: image only until the preprocess arms encode per source).",
     )
     # D-8-PREPROC — the metadata.jsonl the gated `--mode preprocess` arm encodes. A STRING carried
     # as DATA (read Modal-side by fns.preprocess, NOT FS-checked here — Pitfall 1). Defaulted to the
@@ -433,7 +436,8 @@ class ModelConfig(_Base):
         "and which frame law / budget checks run at config load. Explicit by design: H3 model IDs "
         "are directories and Qwen-Image-Edit's is a bare .safetensors filename indistinguishable "
         "in SHAPE from LTX's, so there is nothing to sniff in either case. 'wan' is the "
-        "musubi-tuner RUNNER family — the only one that consumes data.sources.",
+        "musubi-tuner RUNNER family (consumes data.sources as rendered TOML; native families "
+        "consume it as a train-stage mixture).",
     )
     # LTX-2.5 Stage 1 (issue #53 / LTX25_UPSTREAM_DIFF.md) — the checkpoint GENERATION
     # discriminator, meaningful only under model.family == "ltx". Deliberately a SEPARATE field
@@ -3063,25 +3067,47 @@ class SignetConfig(_Base):
                 "issue #53 D1) — not touched by Stage 1. Set validation.two_stage_upscale: false "
                 "for a Stage-1 LTX-2.5 train run."
             )
-        # Family #4 REVERSE guard (slice A) — the multi-source block. Same bidirectional
-        # lean-field-split shape as the h3 / qwen_edit guards above, with one difference worth
-        # stating: those blocks are UNIMPLEMENTED-elsewhere, whereas ``data.sources`` is a coherent
-        # idea on a native family and is refused anyway, because nothing native CONSUMES a source
-        # list. The refusal names the symbol that would land it rather than merely saying no.
+        # The NATIVE multi-source arm. ``data.sources`` on a native family is CONSUMED at train
+        # time by data/multisource.resolve_train_corpus: a weighted mixture over per-source
+        # PRECOMPUTED roots (num_repeats = MIXTURE proportion on the step-driven loop — the
+        # documented divergence from musubi's epoch reading, stated on the field itself). What the
+        # native path admits here is exactly what that consumer honours end-to-end TODAY:
+        # ``kind: image`` sources addressed by cache identity. The video vocabulary describes
+        # PREPROCESS work (windows/buckets at encode — prep/extraction.py holds the arithmetic)
+        # that the per-family preprocess arms do not yet perform per source, so it is refused with
+        # that boundary named rather than accepted-and-ignored.
         if self.model.family != "wan":
             if self.data.sources is not None:
-                raise ValueError(
-                    f"data.sources is set while model.family is {self.model.family!r}: only the "
-                    f"'wan' family (the musubi-tuner runner) consumes a source list. The native "
-                    f"families {list(NATIVE_FAMILIES)} read ONE data.preprocessed_data_root "
-                    f"through signet_trainer.data.precomputed and have no multi-corpus dataset, no "
-                    f"weighted sampler, and no per-source provenance — so this key would load, "
-                    f"diff cleanly and change nothing about the run. "
-                    f"signet_trainer.data.multisource.build_native_source_datasets names what "
-                    f"would land it. Note num_repeats does NOT carry over unchanged: musubi is "
-                    f"EPOCH-driven (3 lengthens the run 3x) and signet's loop is STEP-driven (3 "
-                    f"must re-weight the MIXTURE at a fixed step budget)."
-                )
+                for spec in self.data.sources:
+                    if spec.kind != "image":
+                        if self.model.family in ("qwen_edit", "qwen_image"):
+                            raise ValueError(
+                                f"data.sources[{spec.id!r}] is kind 'video' while model.family is "
+                                f"{self.model.family!r}: this family's frame law pins F to exactly "
+                                f"1 (a video source names clips that can never train here). This "
+                                f"is permanent, not pending — use kind: image sources for corpus "
+                                f"balancing."
+                            )
+                        raise ValueError(
+                            f"data.sources[{spec.id!r}] is kind 'video' while model.family is "
+                            f"{self.model.family!r}: the video extraction vocabulary "
+                            f"(extraction/target_frames/resolution windows) describes PREPROCESS "
+                            f"work, and this family's preprocess arm does not yet encode per "
+                            f"source. signet_trainer.prep.extraction holds the window/bucket "
+                            f"arithmetic that lands it; until the encode pass consumes it, a "
+                            f"video source here would load, diff cleanly and change nothing. "
+                            f"kind: image sources (mixture over already-encoded caches) are "
+                            f"consumed today via "
+                            f"signet_trainer.data.multisource.resolve_train_corpus."
+                        )
+                    if spec.batch_size != 1:
+                        raise ValueError(
+                            f"data.sources[{spec.id!r}] declares batch_size={spec.batch_size} "
+                            f"while model.family is {self.model.family!r}: per-source batch_size "
+                            f"is a musubi bucket-batch knob; signet's native loop is pinned to "
+                            f"batch size 1 (single-bucket law, validators.validate_batch_size), "
+                            f"so any other value here would be silently ignored."
+                        )
             # The musubi ``[general]`` trio. All three are defaulted, so silence is the norm and
             # only a DECLARED value is refused — a non-wan config that never mentions them is
             # untouched, which is what keeps every pre-existing config byte-identical.

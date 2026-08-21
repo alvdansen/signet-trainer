@@ -165,8 +165,9 @@ def test_only_the_opt_in_config_declares_sources_so_absence_is_the_identity_path
 def test_every_other_config_stays_on_a_native_family() -> None:
     """The opt-in is fenced by FAMILY too, not only by the ``sources`` key.
 
-    ``data.sources`` is refused at config load on ltx/h3/qwen_edit, so the two fences agree: a
-    config that does not say ``family: wan`` could not carry sources even if someone added the key.
+    Since W3, native families CAN carry ``kind: image`` sources (train-stage mixture) — but no
+    shipped config does yet, so the declaring set and the wan set still coincide. When a native
+    example config lands (per-source preprocess, W4), BOTH pins update together, deliberately.
     """
     families = {
         path.name: (yaml.safe_load(path.read_text(encoding="utf-8")) or {})

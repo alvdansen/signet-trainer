@@ -183,13 +183,21 @@ def test_train_dataset_uses_config_preprocessed_root_not_hardcoded() -> None:
     """
     body = _function_body(_strip_comments_and_docstrings(_FNS.read_text(encoding="utf-8")), "train")
 
-    # #21 finding 1 (strict_precomputed_pairing) added a second kwarg to this call, so the match is
-    # now whitespace-tolerant rather than an exact one-line substring — the assertion's INTENT
-    # (config.data.preprocessed_data_root, never a hardcoded path) is unchanged.
+    # W3 moved the construction behind data/multisource.resolve_train_corpus (the single native
+    # corpus resolver), so the assertion follows the root THROUGH it: train() must hand the CONFIG
+    # to the resolver, and the resolver must read config.data.preprocessed_data_root. The INTENT
+    # (root from config, never a hardcoded path) is unchanged and a hardcode in EITHER place is red.
     import re  # noqa: PLC0415
 
-    assert re.search(r"PrecomputedDataset\(\s*config\.data\.preprocessed_data_root\b", body), (
-        "train() must build PrecomputedDataset from config.data.preprocessed_data_root"
+    assert re.search(r"resolve_train_corpus\(\s*config\b", body), (
+        "train() must resolve its corpus from the CONFIG via resolve_train_corpus"
+    )
+    resolver_src = (_FNS.parents[1] / "data" / "multisource.py").read_text(encoding="utf-8")
+    assert re.search(
+        r"PrecomputedDataset\(\s*config\.data\.preprocessed_data_root\b", resolver_src
+    ), (
+        "resolve_train_corpus must build the single-root dataset from "
+        "config.data.preprocessed_data_root"
     )
     assert 'PrecomputedDataset(str(DATASET_DIR / ".precomputed"))' not in body, (
         "the hardcoded .precomputed dataset path must be gone (06-10 demo-routing fix)"

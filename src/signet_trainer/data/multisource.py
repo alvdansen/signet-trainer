@@ -1,54 +1,40 @@
-"""Multi-source datasets on signet's NATIVE training loop. NOT LANDED — this is the declared gap.
+"""Multi-source datasets on signet's NATIVE training loop — the TRAIN half, LANDED.
 
-``DataConfig.sources`` (slice A) is honoured by exactly one family: ``wan``, whose runner
-(musubi-tuner) consumes the list as a rendered ``[[datasets]]`` array and owns caching end to end.
-Every signet-NATIVE family — ``ltx``, ``h3``, ``qwen_edit`` — REFUSES the key at config load, and
-this module is the symbol that refusal names.
+``DataConfig.sources`` is honoured by two consumers with a clean split:
 
-WHY THE REFUSAL, in the terms the feature itself sets out. ``config/sources.py`` describes a source
-as a ``(corpus, geometry, sampling policy, repeat weight, cache identity)`` tuple, and notes that
-keeping "sampling policy" separate from its video specialization is what would let an IMAGE family
-use the list for corpus balancing — 500 studio stills at ``num_repeats: 1`` beside 40 hero shots at
-``num_repeats: 3``. That reasoning is sound and it is still the right first native application. It
-is also not the blocker. The blocker is one layer down:
+  * ``model.family: wan`` — the musubi-tuner RUNNER consumes the list as a rendered
+    ``[[datasets]]`` array and owns caching end to end (slice A, unchanged).
+  * every signet-NATIVE family — :func:`resolve_train_corpus` (below) consumes the list at TRAIN
+    time as a weighted mixture over per-source PRECOMPUTED roots: a multi-corpus dataset with
+    per-sample provenance, a weighted sampler reading ``num_repeats`` as a MIXTURE PROPORTION,
+    and a per-source census so a silently-uniform draw is visible.
 
-  * **There is no native consumer of a source LIST.** ``data/precomputed.py`` reads ONE
-    ``preprocessed_data_root`` and enumerates the precomputed latent/condition directories beneath
-    it. Nothing in ``train/loop.py`` or the strategies takes a list of corpora, and nothing carries
-    a per-sample provenance tag. A ``sources:`` key accepted today would be read by no one.
-  * **``num_repeats`` does not mean on this loop what it means on musubi**, which ``SourceSpec``
-    records on the field itself: musubi is EPOCH-driven, so ``num_repeats: 3`` lengthens the run
-    threefold; signet's native loop is STEP-driven, so the same 3 must change MIXTURE PROPORTIONS
-    at a fixed step budget. That is a real sampler, not a field read — a weighted draw across
-    per-source index ranges, with the weights reported in the census so a silently-uniform draw is
-    visible.
-  * **The video extraction vocabulary is meaningless on two of the three.** ``qwen_edit`` pins F to
-    exactly 1 (``validators.validate_qwen_edit_frames``), so "the first N frames" names nothing
-    there; only ``extraction: image`` could ever be legal. ``ltx`` and ``h3`` consume PRECOMPUTED
-    latents, so clip windowing already happened in the encode pass — an ``extraction`` on a native
-    source would describe work the preprocess stage did, not work the loader will do.
+THE SEMANTIC DIVERGENCE, stated once and carried on the field itself (``SourceSpec.num_repeats``):
+musubi is EPOCH-driven, so ``num_repeats: 3`` lengthens the run threefold; signet's native loop is
+STEP-driven, so the same 3 changes MIXTURE PROPORTIONS at a fixed step budget and the wall clock
+is unmoved. An operator who reads one onto the other is wrong by 3x in either time or data balance.
 
-Accepting the key under a native family would therefore be "a config nothing honours": it would
-load, print, diff cleanly against the previous round, and change nothing about the run. That is the
-defect class this schema spends most of its guards on, so the key is refused instead.
+THE CONSUMPTION BOUNDARY that remains: the native PREPROCESS stage. At train time a native source
+is addressed purely by its cache identity (``id``, ``resolve_cache_root``, ``num_repeats``); the
+fields that describe how a corpus BECOMES a cache — ``directory``, ``resolution``, ``kind``,
+``extraction`` and the per-mode keys — are preprocess-stage vocabulary. Until the per-family
+preprocess arms encode per source (``prep/extraction.py`` holds the window/bucket arithmetic,
+already transcribed and tested), ``config/schema.py``'s native arm admits only what the train
+stage can honour end-to-end today: ``kind: image`` sources over already-encoded caches. The video
+vocabulary on a native family is refused THERE, naming this boundary.
 
-WHAT LANDS IT — the three items above, in that order, plus one decision that is not ours: whether
-native multi-source belongs in the DATALOADER (a weighted ``ConcatDataset``) or in the PREPROCESS
-pass (one precomputed root per source, mixed at encode time). The second is closer to how
-``preprocessed_data_root`` already works and costs no loop change; the first is what makes
-``num_repeats`` re-weightable without a re-encode. Neither is implied by slice A.
-
-PURE: stdlib only. No ``torch``, no ``modal`` — this module is imported by nothing yet and must
-stay free to be imported by the config layer's refusal message without dragging a backend in.
+PURE at module scope: stdlib only. No ``torch``, no ``modal`` — ``config/schema.py`` imports
+``NATIVE_FAMILIES`` from here, so the heavy imports live function-locally (HEAVY tier), exactly as
+``data/multisource_native.py``'s own header requires.
 """
 
 from __future__ import annotations
 
-from typing import Sequence
+from typing import Any, Sequence
 
 #: The families whose training path is signet's own loop rather than an external runner. Kept here
-#: rather than re-derived from ``ModelConfig.family`` so the refusal in ``config/schema.py`` and the
-#: gap named by this module cannot drift apart: a fifth family is native unless it says otherwise.
+#: rather than re-derived from ``ModelConfig.family`` so the schema's native arm and this module's
+#: consumers cannot drift apart: a fifth family is native unless it says otherwise.
 NATIVE_FAMILIES: tuple[str, ...] = ("ltx", "h3", "qwen_edit", "qwen_image")
 
 
@@ -57,32 +43,32 @@ def build_native_source_datasets(
     *,
     family: str,
     max_steps: int,
+    data_root: str,
     seed: int = 0,
-) -> object:
-    """Build a weighted multi-corpus dataset + sampler + census for signet's native loop.
+    data_sources: dict[str, str] | list[str] | None = None,
+    strict: bool = False,
+) -> tuple[Any, Any, list[dict[str, Any]]]:
+    """Build the weighted multi-corpus (dataset, sampler, census) for signet's native loop.
 
-    Lands the DATALOADER half of the gap this module documents: a multi-corpus dataset with
-    per-source provenance, a weighted sampler reading ``num_repeats`` as a MIXTURE PROPORTION, and
-    a per-source census so a silently-uniform draw is visible. Implementation (and the torch
-    import) lives in ``data/multisource_native`` so this module stays stdlib-only at module scope —
-    ``config/schema.py:88`` imports ``NATIVE_FAMILIES`` from here.
-
-    STILL OPEN, deliberately, and NOT decided by this function:
-
-    * **Dataloader vs preprocess.** This is the dataloader shape — the one that makes
-      ``num_repeats`` re-weightable without a re-encode. The preprocess shape (mix at encode time)
-      remains a legitimate alternative and a joint call; see this module's header.
-    * **``extraction`` on ltx/h3 still describes PREPROCESS work.** Those families consume
-      PRECOMPUTED latents, so clip windowing already happened in the encode pass. This function
-      balances corpora; it does NOT make ``extraction: head|uniform|...`` meaningful at load time.
-      Honouring the video vocabulary natively is a preprocess-pass change, not a loader one.
+    Each source becomes its own ``PrecomputedDataset`` rooted at ``resolve_cache_root(data_root)``
+    — the declared ``cache_root``, else the derived ``<data_root>/cache/<id>``, the SAME derivation
+    the wan renderer uses, so one config vocabulary addresses one cache layout on both paths.
+    ``data_sources``/``strict`` are threaded through to every per-source dataset unchanged, so a
+    family that trains from a 3-source cache layout (ic_lora, inpaint, a2v, h3) reads the same
+    layout under every source root.
 
     Args:
-        sources: the ``SourceSpec`` list; each needs ``id``, ``cache_root`` and ``num_repeats``.
+        sources: the ``SourceSpec`` list; each needs ``id``, ``num_repeats`` and a resolvable
+            cache root (``resolve_cache_root``).
         family: the model family, for error text only — the caller owns the native/runner split.
         max_steps: the run's step budget. The mixture is a share OF THIS, which is what makes the
             step-driven reading of ``num_repeats`` well defined.
+        data_root: ``DataConfig.preprocessed_data_root`` — the cache PARENT for any source that
+            names no ``cache_root`` (the field's documented second role).
         seed: makes the draw reproducible so two runs are comparable.
+        data_sources: the per-source directory -> output-key map (strategy-declared), or ``None``
+            for ``PrecomputedDataset``'s default video map.
+        strict: ``DataConfig.strict_precomputed_pairing``, threaded per source.
 
     Returns:
         ``(dataset, sampler, census_rows)``.
@@ -103,19 +89,72 @@ def build_native_source_datasets(
     corpora: list[object] = []
     for spec in sources:
         sid = getattr(spec, "id", None)
-        root = getattr(spec, "cache_root", None)
         repeats = getattr(spec, "num_repeats", None)
-        if not sid or root is None or repeats is None:
+        resolve = getattr(spec, "resolve_cache_root", None)
+        if not sid or repeats is None or resolve is None:
             raise ValueError(
-                f"build_native_source_datasets: source {sid!r} is missing id/cache_root/"
-                f"num_repeats. A native corpus is addressed by its OWN cache_root — the single "
-                f"data.preprocessed_data_root cannot stand in for one without inventing a cache "
-                f"identity nobody wrote."
+                f"build_native_source_datasets: source {sid!r} is missing id/num_repeats/"
+                f"resolve_cache_root. A native corpus is addressed by its cache identity — the "
+                f"single data.preprocessed_data_root cannot stand in for one without inventing a "
+                f"cache identity nobody wrote."
             )
         ids.append(str(sid))
         weights.append(int(repeats))
-        corpora.append(PrecomputedDataset(str(root)))
+        corpora.append(
+            PrecomputedDataset(resolve(data_root), data_sources=data_sources, strict=strict)
+        )
 
     dataset = MultiSourceDataset(corpora, ids)
     sampler = MixtureSampler(dataset, weights, num_samples=int(max_steps), seed=seed)
     return dataset, sampler, census(sampler)
+
+
+def resolve_train_corpus(
+    config: Any,
+    *,
+    data_sources: dict[str, str] | list[str] | None = None,
+    arm: str = "train",
+) -> tuple[Any, Any]:
+    """THE single train-stage corpus resolver for every native family arm.
+
+    Returns ``(dataset, sampler)``:
+
+    * ``config.data.sources`` ABSENT — one ``PrecomputedDataset`` over
+      ``config.data.preprocessed_data_root``, ``sampler=None``. This is the byte-identical path
+      every pre-existing config takes; the arm's ``DataLoader`` keeps its seeded shuffle.
+    * ``config.data.sources`` DECLARED — the weighted mixture from
+      :func:`build_native_source_datasets`, with the per-source census PRINTED before any
+      sustained spend, so a silently-uniform draw (every weight 1 doing nothing) is visible in
+      the run log rather than discoverable only from the loss.
+
+    The returned sampler goes to ``train_loop(..., sampler=...)`` — the loop's third
+    family-agnostic seam. Passing it ``None`` is exactly the pre-existing shuffle path.
+    """
+    from signet_trainer.data.precomputed import PrecomputedDataset  # noqa: PLC0415
+
+    if config.data.sources is None:
+        return (
+            PrecomputedDataset(
+                config.data.preprocessed_data_root,
+                data_sources=data_sources,
+                strict=config.data.strict_precomputed_pairing,
+            ),
+            None,
+        )
+
+    dataset, sampler, rows = build_native_source_datasets(
+        config.data.sources,
+        family=config.model.family,
+        max_steps=config.training.max_steps,
+        data_root=config.data.preprocessed_data_root,
+        seed=config.training.seed,
+        data_sources=data_sources,
+        strict=config.data.strict_precomputed_pairing,
+    )
+    print(
+        f"[{arm}] multi-source mixture over {len(rows)} corpora (num_repeats = MIXTURE "
+        f"proportion on this step-driven loop, NOT musubi's epoch run-length):"
+    )
+    for row in rows:
+        print(f"[{arm}]   {row}")
+    return dataset, sampler

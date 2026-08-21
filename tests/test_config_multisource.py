@@ -129,28 +129,57 @@ def test_preprocessed_data_root_is_the_cache_parent_for_an_unnamed_source() -> N
 # ==================================================================================================
 
 
-@pytest.mark.parametrize("family", NATIVE_FAMILIES)
-def test_sources_is_refused_on_every_native_family(family: str) -> None:
-    """Not "meaningless on an image family" — unconsumed on ALL of them, which is stronger.
-
-    ``qwen_edit``'s frame pin does make the video extraction vocabulary meaningless there, and
-    ``kind: image`` corpus balancing would be perfectly coherent. It is refused anyway, because
-    signet's native loop reads ONE ``preprocessed_data_root`` and has no multi-corpus dataset to
-    honour the list with. A key that loads and changes nothing is the defect.
-    """
-    payload = {
+def _native_payload(family: str, *sources: dict) -> dict:
+    return {
         "training_dims": [768, 512, 49],
-        "data": {"preprocessed_data_root": "/data", "sources": [_STILLS]},
+        "data": {"preprocessed_data_root": "/data", "sources": list(sources)},
         "training": {"max_steps": 100},
         "model": {"family": family},
     }
-    with pytest.raises((ValidationError, ValueError)) as exc:
-        SignetConfig.model_validate(payload)
-    message = str(exc.value)
-    assert "data.sources is set" in message
-    assert "build_native_source_datasets" in message, (
-        "the refusal must name the symbol that lands it, not merely say no"
+
+
+_CLIPS = {
+    "id": "clips",
+    "kind": "video",
+    "directory": "/d/Videos",
+    "resolution": [640, 360],
+    "extraction": "head",
+    "target_frames": [1, 21],
+}
+
+
+def test_image_sources_are_accepted_on_a_native_family_and_survive_the_load() -> None:
+    """The W3 lift: the native TRAIN stage consumes the list as a weighted mixture
+    (``data/multisource.resolve_train_corpus``), so ``kind: image`` corpus balancing — the module's
+    own stated first native application — now LOADS instead of being refused."""
+    cfg = SignetConfig.model_validate(
+        _native_payload("ltx", _STILLS, {**_STILLS, "id": "hero", "num_repeats": 3})
     )
+    assert [s.id for s in cfg.data.sources] == ["stills", "hero"]
+    assert cfg.data.sources[1].num_repeats == 3
+
+
+@pytest.mark.parametrize("family", ["ltx", "h3"])
+def test_video_sources_on_a_native_video_family_name_the_preprocess_boundary(family: str) -> None:
+    """The video vocabulary describes PREPROCESS work the native encode arms do not yet perform
+    per source — refused with the boundary named (``prep.extraction``), never accepted-and-ignored."""
+    with pytest.raises((ValidationError, ValueError)) as exc:
+        SignetConfig.model_validate(_native_payload(family, _CLIPS))
+    message = str(exc.value)
+    assert "prep.extraction" in message and "PREPROCESS" in message
+
+
+@pytest.mark.parametrize("family", ["qwen_edit", "qwen_image"])
+def test_video_sources_on_a_frame_pinned_family_are_permanently_refused(family: str) -> None:
+    """qwen families pin F to exactly 1 — a video source is incoherent forever, not pending."""
+    with pytest.raises((ValidationError, ValueError), match="pins F to exactly"):
+        SignetConfig.model_validate(_native_payload(family, _CLIPS))
+
+
+def test_per_source_batch_size_is_refused_on_a_native_family() -> None:
+    """A musubi bucket-batch knob on the batch-size-1 native loop would be silently ignored."""
+    with pytest.raises((ValidationError, ValueError), match="single-bucket law"):
+        SignetConfig.model_validate(_native_payload("ltx", {**_STILLS, "batch_size": 2}))
 
 
 @pytest.mark.parametrize(
@@ -185,31 +214,24 @@ def test_an_ltx_config_that_never_mentions_the_new_fields_is_untouched() -> None
 
 
 def test_build_native_source_datasets_refuses_an_empty_source_list() -> None:
-    """The dataloader half of the gap is LANDED (``data/multisource_native``), so the old
-    ``NotImplementedError`` this test used to assert is gone — the three pieces it named (per-source
-    provenance, a mixture-proportion sampler, a census) now exist. What the builder still refuses is
-    a call with nothing to build from.
-
-    NOTE the config layer's refusal is UNCHANGED: ``data.sources`` is still rejected on native
-    families at load, because ``extraction`` on ltx/h3 describes PREPROCESS work (those families
-    consume precomputed latents) and accepting it here would be a config nothing honours. This
-    builder is reachable programmatically, not yet from a config.
-    """
+    """W3 landed the config path (native families reach this builder through
+    ``resolve_train_corpus``); a call with nothing to build from is still refused."""
     with pytest.raises(ValueError, match="no sources"):
-        build_native_source_datasets([], family="qwen_edit", max_steps=10)
+        build_native_source_datasets([], family="qwen_edit", max_steps=10, data_root="/data")
 
 
-def test_build_native_source_datasets_requires_a_per_source_cache_root() -> None:
-    """A native corpus is addressed by its OWN cache_root; the single ``preprocessed_data_root``
-    cannot stand in for one without inventing a cache identity nobody wrote."""
+def test_build_native_source_datasets_requires_a_resolvable_cache_identity() -> None:
+    """A native corpus is addressed by its cache identity — ``resolve_cache_root`` (declared root
+    or the derived ``<data_root>/cache/<id>``). A spec that cannot resolve one is refused before
+    any dataset is touched."""
 
     class _Spec:
         id = "a"
-        cache_root = None
         num_repeats = 1
+        # no resolve_cache_root
 
-    with pytest.raises(ValueError, match="cache_root"):
-        build_native_source_datasets([_Spec()], family="qwen_edit", max_steps=10)
+    with pytest.raises(ValueError, match="resolve_cache_root"):
+        build_native_source_datasets([_Spec()], family="qwen_edit", max_steps=10, data_root="/d")
 
 
 # ==================================================================================================

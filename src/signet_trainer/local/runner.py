@@ -425,6 +425,12 @@ def run(
             device=torch.device(device),
         )
 
+        if config.data.sources is not None:
+            raise RuntimeError(
+                "[local] data.sources is declared but the local runner reads ONE data root — "
+                "multi-source is the gated Modal path's TRAIN-stage mixture "
+                "(data/multisource.resolve_train_corpus). Remove sources for a local run."
+            )
         dataset = PrecomputedDataset(str(paths.data_root))
 
         ckpt_manager = CheckpointManager(paths.output_dir, keep_n=config.training.keep_checkpoints)
