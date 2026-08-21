@@ -588,8 +588,8 @@ def test_h3_is_a_named_stub_pointing_at_its_real_home() -> None:
 
 def test_unknown_family_raises_rather_than_falling_back_to_ltx() -> None:
     with pytest.raises(ValueError, match="unknown model family"):
-        build_loop_hooks("wan")
-    assert sorted(LOOP_HOOKS_BY_FAMILY) == ["h3", "ltx", "qwen_edit", "qwen_image"]
+        build_loop_hooks("svd")
+    assert sorted(LOOP_HOOKS_BY_FAMILY) == ["h3", "ltx", "qwen_edit", "qwen_image", "wan"]
 
 
 def test_qwen_edit_resolves_to_the_real_pair() -> None:

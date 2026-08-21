@@ -487,6 +487,11 @@ _NOT_A_MODEL_FORWARD = "not a model forward"  # tokenizer / processor / callback
 #: entries must be provably grad-free, `_TRAINING_STEP` entries must provably NOT be. The AST cannot
 #: tell a VAE from a tokenizer and does not pretend to; a human says so once, in a checked list.
 _FORWARD_SITE_REGISTRY: dict[tuple[str, str, str, str | None], tuple[str, str]] = {
+    ("train/wan_step.py", "_wan_step", "model", None): (
+        _TRAINING_STEP,
+        "the native wan per-step DiT forward (W5) - a graph is REQUIRED; the velocity loss "
+        "backpropagates through it into the PEFT adapters.",
+    ),
     ("modal/fns.py", "_ltx_sources_preprocess", "preprocess_dataset_fn", None): (
         _GRAD_FREE_VIA_CALLER,
         "the CANONICAL ltx-trainer preprocess_dataset dispatched per source (W4b) - the same "

@@ -43,6 +43,8 @@ LOOP_HOOKS_BY_FAMILY: dict[str, str] = {
     "h3": "modal/fns.py::h3_train's inline _h3_step closure (fns.py:4111-4141)",
     "qwen_edit": "train/qwen_edit_step.build_qwen_edit_step_fn + qwen_edit_collate_fn",
     "qwen_image": "train/qwen_image_step.build_qwen_image_step_fn + qwen_image_collate_fn",
+    "wan": "train/wan_step.build_wan_step_fn + wan_collate_fn (engine: native ONLY — the musubi "
+    "engine never reaches signet's loop)",
 }
 
 
@@ -108,6 +110,26 @@ def build_loop_hooks(family: str, **kwargs: Any) -> LoopHooks:
             "lift that closure into train/h3_step.py as build_h3_step_fn(strategy, ...) and "
             "register it in this branch — the qwen_edit branch below is the shape to copy. Do NOT "
             "fall back to LoopHooks(None, None): that is the LTX forward."
+        )
+
+    if family == "wan":
+        from signet_trainer.train.wan_step import (  # noqa: PLC0415 — family-local
+            build_wan_step_fn,
+            wan_collate_fn,
+        )
+
+        missing = [name for name in ("strategy", "seed") if name not in kwargs]
+        if missing:
+            raise ValueError(
+                f"build_loop_hooks('wan') requires {missing}: the step needs an already-"
+                f"constructed WanStrategy (device/dtype) and the run seed (ONE torch.Generator "
+                f"owns sigma AND noise, so a run is reproducible from its seed). This branch is "
+                f"the NATIVE engine only — wan_engine: musubi runs in musubi-tuner's own loop and "
+                f"never reaches these hooks."
+            )
+        return LoopHooks(
+            step_fn=build_wan_step_fn(**kwargs),
+            collate_fn=wan_collate_fn,
         )
 
     if family == "qwen_image":
