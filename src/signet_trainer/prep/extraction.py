@@ -56,7 +56,9 @@ def _floor_to(n: int, d: int) -> int:
     return n - n % d
 
 
-def enumerate_buckets(width: int, height: int) -> tuple[tuple[int, int], ...]:
+def enumerate_buckets(
+    width: int, height: int, *, step: int = RESOLUTION_STEP
+) -> tuple[tuple[int, int], ...]:
     """The enumerated bucket set for an AREA budget ``width*height``.
 
     Transcribed from musubi ``bucket.py:93-102``::
@@ -70,20 +72,27 @@ def enumerate_buckets(width: int, height: int) -> tuple[tuple[int, int], ...]:
 
     ``resolution: [W, H]`` is consumed ONLY as the area — the specific W/H pair an operator wrote
     does not itself become a bucket unless the enumeration happens to produce it.
+
+    ``step`` parameterizes the resolution law per family: 16 (the default) is musubi's Wan
+    step; LTX requires 32 (``parse_resolution_buckets``: W,H % 32 — see
+    notes/LTX_PREPROCESS_CONTRACT.md). The enumeration arithmetic is IDENTICAL — only the
+    floor grid changes.
     """
     area = int(width) * int(height)
     if area <= 0:
         raise ValueError(f"invalid area budget {width}x{height}: must be positive.")
+    if step < 1:
+        raise ValueError(f"invalid resolution step {step}.")
     sqrt_size = int(math.sqrt(area))
-    min_size = _floor_to(sqrt_size // 2, RESOLUTION_STEP)
+    min_size = _floor_to(sqrt_size // 2, step)
     if min_size <= 0:
         raise ValueError(
-            f"area budget {width}x{height} is too small to enumerate x{RESOLUTION_STEP} buckets "
+            f"area budget {width}x{height} is too small to enumerate x{step} buckets "
             f"(sqrt {sqrt_size} -> min size {min_size})."
         )
     buckets: set[tuple[int, int]] = set()
-    for w in range(min_size, sqrt_size + RESOLUTION_STEP, RESOLUTION_STEP):
-        h = _floor_to(area // w, RESOLUTION_STEP)
+    for w in range(min_size, sqrt_size + step, step):
+        h = _floor_to(area // w, step)
         if h > 0:
             buckets.add((w, h))
             buckets.add((h, w))
@@ -125,7 +134,9 @@ def cover_center_crop(
     return (resize_w, resize_h), (left, top, left + bucket_width, top + bucket_height)
 
 
-def round_target_frames(target_frames: list[int] | tuple[int, ...]) -> tuple[int, ...]:
+def round_target_frames(
+    target_frames: list[int] | tuple[int, ...], *, stride: int = FRAME_LAW_STRIDE
+) -> tuple[int, ...]:
     """The N*4+1 law applied to ``target_frames`` — musubi ``image_video_dataset.py:644-659``.
 
     ``sorted(set(...))`` then ``f -> (f-1)//4*4 + 1`` (a FLOOR to the nearest N*4+1: 26 -> 25,
@@ -133,6 +144,10 @@ def round_target_frames(target_frames: list[int] | tuple[int, ...]) -> tuple[int
     collapses to ``[21, 25]`` and ``[25, 26, 27, 28]`` to ``[25]`` — item counts change silently
     upstream, so this port refuses nothing but RETURNS the collapsed tuple exactly as musubi
     computes it; the caller's census is where a collapse becomes visible.
+
+    ``stride`` parameterizes the temporal law per family: 4 (the default) is Wan's VAE
+    stride (N*4+1); LTX's is 8 (N*8+1 — ``parse_resolution_buckets``: F % 8 == 1). Same
+    floor, same round-then-dedup collapse semantics on either grid.
     """
     rounded = []
     for f in sorted(set(int(f) for f in target_frames)):
@@ -141,7 +156,7 @@ def round_target_frames(target_frames: list[int] | tuple[int, ...]) -> tuple[int
                 f"invalid target frame {f}: musubi's rounding ((f-1)//4*4+1) produces garbage "
                 f"below 1 and the upstream code does not guard it — this port does."
             )
-        rounded.append((f - 1) // FRAME_LAW_STRIDE * FRAME_LAW_STRIDE + 1)
+        rounded.append((f - 1) // stride * stride + 1)
     return tuple(sorted(set(rounded)))
 
 
@@ -169,6 +184,7 @@ def extract_windows(
     frame_stride: int = 1,
     frame_sample: int = 1,
     max_frames: int = 129,
+    frame_law_stride: int = FRAME_LAW_STRIDE,
 ) -> tuple[Window, ...]:
     """The per-mode window table — musubi ``image_video_dataset.py:741-771``, verbatim semantics.
 
@@ -231,7 +247,7 @@ def extract_windows(
                         seen.add(start)
                         windows.append(Window(start, f))
     elif mode == "full":
-        f = (min(frame_count, max_frames) - 1) // FRAME_LAW_STRIDE * FRAME_LAW_STRIDE + 1
+        f = (min(frame_count, max_frames) - 1) // frame_law_stride * frame_law_stride + 1
         windows.append(Window(0, f))
     else:
         raise ValueError(
