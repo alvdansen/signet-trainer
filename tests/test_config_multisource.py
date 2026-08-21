@@ -159,10 +159,12 @@ def test_image_sources_are_accepted_on_a_native_family_and_survive_the_load() ->
     assert cfg.data.sources[1].num_repeats == 3
 
 
-def test_video_sources_on_h3_name_the_w6_boundary() -> None:
-    """h3's preprocess arm does not yet encode per source — refused with the boundary named,
-    never accepted-and-ignored. (ltx's refusal was LIFTED in W4b — tests below.)"""
-    with pytest.raises((ValidationError, ValueError), match="W6 scope"):
+def test_video_sources_on_h3_name_the_pairing_ruling() -> None:
+    """h3's per-source video encode is refused with its REAL blocker named: the source schema
+    carries no reference-pairing vocabulary, and inventing one would describe corpora nobody
+    declared — a joint design ruling, not a mechanical port. (ltx and wan-native consume the
+    video vocabulary fully; image sources on h3 mixture-train today.)"""
+    with pytest.raises((ValidationError, ValueError), match="REFERENCE-PAIRING"):
         SignetConfig.model_validate(_native_payload("h3", _CLIPS))
 
 

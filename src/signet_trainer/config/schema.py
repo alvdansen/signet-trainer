@@ -3119,10 +3119,16 @@ class SignetConfig(_Base):
                         if self.model.family == "h3":
                             raise ValueError(
                                 f"data.sources[{spec.id!r}] is kind 'video' while model.family is "
-                                f"'h3': the h3 preprocess arm does not yet encode per source "
-                                f"(W6 scope — the ltx arms land the pattern via "
-                                f"signet_trainer.prep.ltx_source_plan). Until then a video "
-                                f"source here would load, diff cleanly and change nothing."
+                                f"'h3': h3's encode contract carries REFERENCE-PAIRING vocabulary "
+                                f"the source schema does not (reference_pair_seed / "
+                                f"references_per_sample / environment_ref_last — "
+                                f"fns.h3_preprocess), and how references pair PER SOURCE is an "
+                                f"open design ruling, not a mechanical port — inventing a "
+                                f"convention here would describe corpora nobody declared. "
+                                f"kind: image sources (train-stage mixture over already-encoded "
+                                f"caches) are consumed today; the per-source video encode lands "
+                                f"WITH the pairing ruling. The ltx/wan arms "
+                                f"(prep/ltx_source_plan, prep/wan_encode) are the pattern."
                             )
                         # ltx (either generation): the video vocabulary is CONSUMED — the
                         # preprocess arms pre-cut windows (prep/ltx_source_plan +
