@@ -487,6 +487,12 @@ _NOT_A_MODEL_FORWARD = "not a model forward"  # tokenizer / processor / callback
 #: entries must be provably grad-free, `_TRAINING_STEP` entries must provably NOT be. The AST cannot
 #: tell a VAE from a tokenizer and does not pretend to; a human says so once, in a checked list.
 _FORWARD_SITE_REGISTRY: dict[tuple[str, str, str, str | None], tuple[str, str]] = {
+    ("modal/fns.py", "_ltx_sources_preprocess", "preprocess_dataset_fn", None): (
+        _GRAD_FREE_VIA_CALLER,
+        "the CANONICAL ltx-trainer preprocess_dataset dispatched per source (W4b) - the same "
+        "upstream script the single-corpus arms call directly; the no-grad discipline lives "
+        "INSIDE the canonical callee (its own encode paths), per the canonical-path law.",
+    ),
     # ---- the pre-encode: the class's home ground -------------------------------------------------
     ("prep/h3_encode.py", "encode_video_latents", "vae", "encode"): (
         _GRAD_FREE_REQUIRED,

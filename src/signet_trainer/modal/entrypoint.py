@@ -874,6 +874,34 @@ def _qwen_image_encode_params(cfg: object) -> dict[str, object] | None:
     }
 
 
+def _ltx_sources_plan(cfg: object) -> list | None:
+    """The per-source plan for the LTX preprocess arms (W4b), or None for the manifest path.
+
+    One dict per source, everything the container needs and NOTHING it must re-derive: resolved
+    cache_root (declared wins, else <root>/cache/<id>), inherited caption_extension, the
+    extraction vocabulary verbatim. The schema's LTX arm already validated the laws (%32 edges,
+    8k+1 frames) so the container never repairs."""
+    if cfg.data.sources is None:
+        return None
+    return [
+        {
+            "id": src.id,
+            "kind": src.kind,
+            "directory": src.directory,
+            "cache_root": src.resolve_cache_root(cfg.data.preprocessed_data_root),
+            "caption_extension": src.caption_extension or cfg.data.caption_extension,
+            "width": src.resolution[0],
+            "height": src.resolution[1],
+            "extraction": src.extraction.value,
+            "target_frames": list(src.target_frames),
+            "frame_stride": src.frame_stride,
+            "frame_sample": src.frame_sample,
+            "max_frames": src.max_frames,
+        }
+        for src in cfg.data.sources
+    ]
+
+
 def _qwen_edit_refuse_on_gaps(cfg: object, *, mode: str) -> None:
     """Abort pre-dispatch, naming every gap at once, when a qwen_edit config cannot drive ``mode``.
 
@@ -1855,6 +1883,7 @@ def main(config: str, approve: bool = False, mode: str = "train") -> None:
             video_vae_path=cfg.ltx25.video_vae_path,
             audio_vae_path=cfg.ltx25.audio_vae_path,
             overwrite=cfg.data.preprocess_overwrite,
+            sources_plan=_ltx_sources_plan(cfg),
         )
         _watch_dispatch(
             fc,
@@ -1901,6 +1930,7 @@ def main(config: str, approve: bool = False, mode: str = "train") -> None:
             # #35 step 3: the ONE operator-visible re-encode knob, config-driven (D-NOHARDCODE) —
             # default False keeps this dispatch byte-identical to before the field existed.
             overwrite=cfg.data.preprocess_overwrite,
+            sources_plan=_ltx_sources_plan(cfg),
         )
         _watch_dispatch(
             fc,

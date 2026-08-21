@@ -156,6 +156,7 @@ def preprocess(
     mask_output_dir_name: str = "video_masks",
     with_audio: bool = False,
     overwrite: bool = False,
+    sources_plan: list | None = None,
 ) -> str:
     """Stage 1 — run the CANONICAL ``process_dataset.py`` encode, write the precomputed dir to the Volume.
 
@@ -233,6 +234,26 @@ def preprocess(
     # by BARE name, so its scripts/ dir must be on sys.path before the import.
     sys.path.insert(0, "/opt/LTX-2/packages/ltx-trainer/scripts")
     from process_dataset import preprocess_dataset
+
+    # W4b — MULTI-SOURCE: each source is planned (prep/ltx_source_plan), staged (windows pre-cut
+    # to distinct lossless clips / stills copied — upstream has NO per-row frame range, see
+    # notes/LTX_PREPROCESS_CONTRACT.md), then encoded by the SAME canonical call with per-source
+    # buckets into its OWN cache_root. The conditioning extras are single-corpus-only scope.
+    if sources_plan is not None:
+        if reference_column is not None or mask_column is not None or with_audio:
+            raise RuntimeError(
+                "[preprocess] data.sources cannot combine with reference/mask/audio encoding — "
+                "those thread per-manifest columns the derived window metadata does not carry. "
+                "Use the single-corpus manifest path for ic_lora/inpaint/a2v encodes."
+            )
+        return _ltx_sources_preprocess(
+            sources_plan,
+            preprocess_dataset,
+            model_path=str(WEIGHTS_DIR / "ltx-2.3-22b-dev.safetensors"),
+            text_encoder_path=str(WEIGHTS_DIR / "gemma-3-12b-it"),
+            overwrite=overwrite,
+            arm="preprocess",
+        )
 
     preprocess_dataset(
         dataset_file=metadata_path,
@@ -323,6 +344,85 @@ def preprocess(
     return output_dir
 
 
+def _ltx_sources_preprocess(
+    sources_plan: list,
+    preprocess_dataset_fn,
+    *,
+    model_path: str,
+    text_encoder_path: str,
+    overwrite: bool,
+    arm: str,
+    extra_kwargs: dict | None = None,
+) -> str:
+    """Per-source LTX encode: plan -> stage (cut/copy) -> ONE canonical call per source.
+
+    Every derived clip matches its bucket exactly (the plan cut it to that length), so the
+    canonical tool's min-frames filter and head-slice never act. Buckets are per source; output
+    is the source's OWN cache_root — the layout resolve_train_corpus mixes at train time.
+    """
+    from signet_trainer.prep.ltx_source_plan import (  # noqa: PLC0415
+        plan_ltx_image_source,
+        plan_ltx_video_source,
+    )
+    from signet_trainer.prep.ltx_window_cut import (  # noqa: PLC0415
+        ltx_image_corpus,
+        ltx_video_corpus,
+        stage_ltx_source,
+    )
+
+    summaries: list[str] = []
+    for src in sources_plan:
+        sid = str(src["id"])
+        resolution = (int(src["width"]), int(src["height"]))
+        if src["kind"] == "image":
+            plan = plan_ltx_image_source(
+                source_id=sid,
+                resolution=resolution,
+                images=ltx_image_corpus(str(src["directory"]), str(src["caption_extension"])),
+            )
+        else:
+            plan = plan_ltx_video_source(
+                source_id=sid,
+                resolution=resolution,
+                extraction=str(src["extraction"]),
+                target_frames=tuple(int(f) for f in src["target_frames"]),
+                clips=ltx_video_corpus(str(src["directory"]), str(src["caption_extension"])),
+                frame_stride=int(src["frame_stride"]),
+                frame_sample=int(src["frame_sample"]),
+                max_frames=int(src["max_frames"]),
+            )
+        dataset_file = stage_ltx_source(
+            directory=str(src["directory"]),
+            cache_root=str(src["cache_root"]),
+            plan=plan,
+            overwrite=overwrite,
+        )
+        print(
+            f"[{arm}] source {sid!r}: {len(plan.items)} derived item(s), buckets "
+            f"{list(plan.buckets)} -> {src['cache_root']}"
+        )
+        preprocess_dataset_fn(
+            dataset_file=dataset_file,
+            caption_column="caption",
+            video_column="media_path",
+            resolution_buckets=list(plan.buckets),
+            batch_size=1,
+            output_dir=str(src["cache_root"]),
+            lora_trigger=None,
+            vae_tiling=True,
+            decode=False,
+            model_path=model_path,
+            text_encoder_path=text_encoder_path,
+            device="cuda",
+            overwrite=overwrite,
+            **(extra_kwargs or {}),
+        )
+        summaries.append(f"{sid}: {len(plan.items)} item(s)")
+    dataset_vol.commit()
+    summary = f"[{arm}] multi-source encode done — " + "; ".join(summaries)
+    print(summary)
+    return summary
+
 @app.function(
     # Same GPU class as the 2.3 preprocess arm (22B LoRA fits A100-80GB); ltx25_gpu_image carries
     # the v1.2.0 pin (LTX25_COMMIT_SHA) instead of gpu_image's LTX2_COMMIT_SHA (issue #53 Stage 1).
@@ -341,6 +441,7 @@ def ltx25_preprocess(
     video_vae_path: str | None = None,
     audio_vae_path: str | None = None,
     overwrite: bool = False,
+    sources_plan: list | None = None,
 ) -> str:
     """LTX-2.5 Stage 1 (issue #53) — the canonical pre-encode, running upstream's OWN v1.2.0
     ``process_dataset.py``/``process_captions.py`` (from ``/opt/LTX-25``, NOT ``/opt/LTX-2``) with
@@ -403,6 +504,28 @@ def ltx25_preprocess(
     # /opt/LTX-2 — the v1.2.0 checkout this image built (delta 1).
     sys.path.insert(0, "/opt/LTX-25/packages/ltx-trainer/scripts")
     from process_dataset import preprocess_dataset  # noqa: PLC0415
+
+    # W4b — MULTI-SOURCE (same shape as preprocess()'s branch): per-source stage + canonical call.
+    # Provenance is per cache_root: readiness asserted and PROVENANCE.json written for EACH source
+    # root (the mixed-cache refusal guards every root, not just the parent).
+    if sources_plan is not None:
+        for _src in sources_plan:
+            assert_output_dir_ready_for_ltx25_encode(
+                str(_src["cache_root"]), gemma_root=gemma_root, overwrite=overwrite
+            )
+        result = _ltx_sources_preprocess(
+            sources_plan,
+            preprocess_dataset,
+            model_path=checkpoint_path,
+            text_encoder_path=text_encoder_path,
+            overwrite=overwrite,
+            arm="ltx25_preprocess",
+            extra_kwargs={"video_vae_path": video_vae_path, "audio_vae_path": audio_vae_path},
+        )
+        for _src in sources_plan:
+            write_provenance(str(_src["cache_root"]), gemma_root=gemma_root)
+        dataset_vol.commit()
+        return result
 
     preprocess_dataset(
         dataset_file=metadata_path,

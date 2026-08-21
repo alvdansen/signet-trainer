@@ -50,6 +50,9 @@ _SOURCES_OPT_IN = {
     # per-source cache roots) + train-stage mixture on family qwen_image. The wan subset below is
     # pinned separately.
     "qwen_image_multisource.example.yaml",
+    # W4b — the LTX sources config: the Kaboom two-views-plus-stills shape with pre-cut
+    # extraction windows through the CANONICAL encoder, per source.
+    "ltx_multisource.example.yaml",
 }
 
 #: The wan subset of the opt-in set — the configs the musubi RUNNER consumes. Pinned separately

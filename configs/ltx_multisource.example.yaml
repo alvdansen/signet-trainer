@@ -1,0 +1,61 @@
+# LTX multi-source with musubi-style extraction — the Kaboom shape on the LTX family (W4b).
+#
+# WHAT THIS SHOWS: the resolution-vs-temporal-extent trade inside one run, on signet's native
+# loop with the CANONICAL LTX encoder. One video corpus read through TWO views plus a stills
+# corpus, exactly the pattern Timothy's Wan 2.1 method pioneered:
+#
+#   appearance : head windows at high resolution — expensive-and-narrow detail
+#   motion     : uniform windows at low resolution — cheap-and-wide movement
+#   stills     : an image corpus at maximum detail, weighted 2x into the mixture
+#
+#   --mode preprocess : per source, extraction windows are PRE-CUT to distinct lossless clips
+#                       under <cache_root>/.windows/ (upstream has NO per-row frame range —
+#                       notes/LTX_PREPROCESS_CONTRACT.md), then the canonical process_dataset
+#                       encodes each derived corpus at that source's exact buckets into its OWN
+#                       cache root.
+#   --mode train      : resolve_train_corpus mixes the caches; num_repeats is a MIXTURE
+#                       proportion of the fixed step budget (step-driven loop), NOT musubi's
+#                       epoch run-length.
+#
+# LTX laws (validated at config load, refused before any container is billed):
+#   resolution edges % 32 == 0; every target_frames entry % 8 == 1.
+training_dims: [1024, 576, 49]
+
+data:
+  preprocessed_data_root: /dataset/.precomputed_ltx_ms
+  num_dataloader_workers: 2
+  batch_size: 1
+  resolution_buckets:
+    - 1024x576x49
+  sources:
+    - id: appearance
+      kind: video
+      directory: /dataset/kaboom_ms/videos
+      resolution: [1024, 576]
+      extraction: head
+      target_frames: [1, 49]      # 1-frame appearance anchors + 49-frame head clips
+    - id: motion
+      kind: video
+      directory: /dataset/kaboom_ms/videos   # the SAME corpus, its own cache identity
+      resolution: [640, 352]
+      extraction: uniform
+      target_frames: [49]
+      frame_sample: 2             # first + last possible 49f window per clip
+    - id: stills
+      kind: image
+      directory: /dataset/kaboom_ms/stills
+      resolution: [1024, 576]
+      extraction: image
+      num_repeats: 2              # MIXTURE proportion — over-drawn relative to corpus size
+
+training:
+  max_steps: 3000
+  checkpoint_every: 250
+  seed: 42
+
+modal:
+  hourly_rate_usd: 1.64      # [ASSUMED] A100-80GB $/hr — modal/cost.py's own annotation
+  est_hours: 3.0             # ⚠ DECLARED, NOT MEASURED for this corpus shape
+  cost_guardrail_usd: 50.0
+
+seed: 42

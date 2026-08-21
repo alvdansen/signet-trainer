@@ -3088,18 +3088,44 @@ class SignetConfig(_Base):
                                 f"is permanent, not pending — use kind: image sources for corpus "
                                 f"balancing."
                             )
-                        raise ValueError(
-                            f"data.sources[{spec.id!r}] is kind 'video' while model.family is "
-                            f"{self.model.family!r}: the video extraction vocabulary "
-                            f"(extraction/target_frames/resolution windows) describes PREPROCESS "
-                            f"work, and this family's preprocess arm does not yet encode per "
-                            f"source. signet_trainer.prep.extraction holds the window/bucket "
-                            f"arithmetic that lands it; until the encode pass consumes it, a "
-                            f"video source here would load, diff cleanly and change nothing. "
-                            f"kind: image sources (mixture over already-encoded caches) are "
-                            f"consumed today via "
-                            f"signet_trainer.data.multisource.resolve_train_corpus."
-                        )
+                        if self.model.family == "h3":
+                            raise ValueError(
+                                f"data.sources[{spec.id!r}] is kind 'video' while model.family is "
+                                f"'h3': the h3 preprocess arm does not yet encode per source "
+                                f"(W6 scope — the ltx arms land the pattern via "
+                                f"signet_trainer.prep.ltx_source_plan). Until then a video "
+                                f"source here would load, diff cleanly and change nothing."
+                            )
+                        # ltx (either generation): the video vocabulary is CONSUMED — the
+                        # preprocess arms pre-cut windows (prep/ltx_source_plan +
+                        # prep/ltx_window_cut) and run the canonical encoder per source.
+                    if self.model.family == "ltx":
+                        # LTX's own laws (upstream parse_resolution_buckets, transcribed in
+                        # notes/LTX_PREPROCESS_CONTRACT.md): W,H % 32 == 0; F % 8 == 1. The
+                        # 8k+1 law is a strict subset of SourceSpec's musubi 4k+1 gate, so a
+                        # value passing here always passes there — never the reverse.
+                        w, h = spec.resolution
+                        if w % 32 != 0 or h % 32 != 0:
+                            raise ValueError(
+                                f"data.sources[{spec.id!r}]: resolution {[w, h]} violates LTX's "
+                                f"%32 law (parse_resolution_buckets refuses it inside the metered "
+                                f"container). Declare x32 edges, e.g. [{w - w % 32}, "
+                                f"{h - h % 32}]."
+                            )
+                        bad_frames = [f for f in spec.target_frames if f % 8 != 1]
+                        if bad_frames:
+                            raise ValueError(
+                                f"data.sources[{spec.id!r}]: target_frames {bad_frames} violate "
+                                f"LTX's F % 8 == 1 law (parse_resolution_buckets). Nearest legal "
+                                f"values: {[(f - 1) // 8 * 8 + 1 for f in bad_frames]}."
+                            )
+                        if spec.extraction.value == "full" and spec.max_frames % 8 != 1:
+                            raise ValueError(
+                                f"data.sources[{spec.id!r}]: max_frames={spec.max_frames} on "
+                                f"extraction 'full' violates LTX's F % 8 == 1 law — the derived "
+                                f"full-clip window is floored to 8k+1 and must land on a legal "
+                                f"bucket. Declare {(spec.max_frames - 1) // 8 * 8 + 1}."
+                            )
                     if spec.batch_size != 1:
                         raise ValueError(
                             f"data.sources[{spec.id!r}] declares batch_size={spec.batch_size} "

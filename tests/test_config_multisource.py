@@ -159,14 +159,48 @@ def test_image_sources_are_accepted_on_a_native_family_and_survive_the_load() ->
     assert cfg.data.sources[1].num_repeats == 3
 
 
-@pytest.mark.parametrize("family", ["ltx", "h3"])
-def test_video_sources_on_a_native_video_family_name_the_preprocess_boundary(family: str) -> None:
-    """The video vocabulary describes PREPROCESS work the native encode arms do not yet perform
-    per source — refused with the boundary named (``prep.extraction``), never accepted-and-ignored."""
-    with pytest.raises((ValidationError, ValueError)) as exc:
-        SignetConfig.model_validate(_native_payload(family, _CLIPS))
-    message = str(exc.value)
-    assert "prep.extraction" in message and "PREPROCESS" in message
+def test_video_sources_on_h3_name_the_w6_boundary() -> None:
+    """h3's preprocess arm does not yet encode per source — refused with the boundary named,
+    never accepted-and-ignored. (ltx's refusal was LIFTED in W4b — tests below.)"""
+    with pytest.raises((ValidationError, ValueError), match="W6 scope"):
+        SignetConfig.model_validate(_native_payload("h3", _CLIPS))
+
+
+_LTX_CLIPS = {
+    "id": "clips",
+    "kind": "video",
+    "directory": "/d/Videos",
+    "resolution": [640, 352],       # both edges %32 — the LTX law
+    "extraction": "head",
+    "target_frames": [1, 49],       # both %8 == 1 — the LTX law (subset of the 4k+1 gate)
+}
+
+
+def test_ltx_accepts_video_sources_under_its_own_laws() -> None:
+    """W4b: the ltx preprocess arms consume the video vocabulary (pre-cut windows via
+    prep/ltx_source_plan + the canonical encoder per source), so a law-conforming video source
+    LOADS."""
+    cfg = SignetConfig.model_validate(_native_payload("ltx", _LTX_CLIPS))
+    (src,) = cfg.data.sources
+    assert src.kind == "video" and list(src.target_frames) == [1, 49]
+
+
+def test_ltx_refuses_a_resolution_off_the_32_grid() -> None:
+    """[640, 360] passes musubi's 16-floor but violates LTX's %32 law — refused HERE, at config
+    load, naming the nearest legal edges, not inside the metered container."""
+    with pytest.raises((ValidationError, ValueError), match="%32 law"):
+        SignetConfig.model_validate(
+            _native_payload("ltx", {**_LTX_CLIPS, "resolution": [640, 360]})
+        )
+
+
+def test_ltx_refuses_target_frames_off_the_8k_plus_1_grid() -> None:
+    """21 satisfies musubi's 4k+1 gate but not LTX's 8k+1 — the per-family stricter law fires
+    with the nearest legal value named."""
+    with pytest.raises((ValidationError, ValueError), match="F % 8 == 1"):
+        SignetConfig.model_validate(
+            _native_payload("ltx", {**_LTX_CLIPS, "target_frames": [1, 21]})
+        )
 
 
 @pytest.mark.parametrize("family", ["qwen_edit", "qwen_image"])
