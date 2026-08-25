@@ -668,7 +668,7 @@ def assert_qwen_edit_control_geometry(
     ``qwen_edit_geometry`` declares at :129 and :136. Pre-resizing with signet's own function and
     then passing the RESULT would resample every image twice, producing pixels neither channel sees
     at inference — the exact failure ``prepare_qwen_edit_image`` refuses for the training leg
-    (``prep/qwen_edit_encode.py:426-435``).
+    (``prep/qwen_edit_encode.py:436-445``).
 
     So the house rule "control images go through signet's geometry, never a fresh transcription" is
     honoured as an EQUALITY GATE rather than as a second resize: for every image, signet's
@@ -884,7 +884,7 @@ def qwen_edit_generate(
     :func:`assert_qwen_edit_control_geometry` proves those two resizes equal what
     ``conditioning/qwen_edit_geometry`` would compute, per image, before the render. That is how
     signet's geometry stays the authority without double-resampling; pre-resizing here would be the
-    bug rather than the rule (``prep/qwen_edit_encode.py:426-435`` refuses the same thing on the
+    bug rather than the rule (``prep/qwen_edit_encode.py:436-445`` refuses the same thing on the
     training leg).
 
     Args:

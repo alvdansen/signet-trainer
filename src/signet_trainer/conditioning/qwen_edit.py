@@ -92,6 +92,7 @@ inferred from pixels.
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -120,6 +121,7 @@ __all__ = [
     "QwenControlSlot",
     "QwenEditModelInputs",
     "QwenEditStrategy",
+    "caption_dropout_for",
     "resolve_control_slots",
 ]
 
@@ -324,6 +326,82 @@ def _entry_get(entry: Any, name: str) -> Any:
 
 
 # --------------------------------------------------------------------------------------------------
+# The caption-dropout draw — STATELESS, the ``h3_ref.reference_dropout_for`` pattern. Stdlib only.
+#
+# Deliberately NOT drawn from the ``torch.Generator`` this strategy already receives for the noise.
+# Two reasons, and the second is the one that decides it:
+#
+#   1. That generator is a shared STREAM. Consuming a value from it on some steps and not others
+#      re-phases every subsequent noise draw, so turning dropout on would change the noise the model
+#      sees at every step after the first drop — two levers moved, one result, and no way to
+#      attribute it. Stateless means the noise stream at rate 0.05 is byte-identical to the noise
+#      stream at rate 0.0 for the same seed, which is what makes this a ONE-LEVER change.
+#   2. A stream draw is not reproducible from ``(sample, step)`` alone: it depends on how many draws
+#      preceded it, so a resumed run, a re-ordered dataloader or an added sample silently re-rolls
+#      every decision. blake2b over ``(domain, seed, idx, step)`` answers the same question the same
+#      way in this process and in a Modal container, at any point in the run.
+#
+# The helpers below are transcribed from ``h3_ref.py:143-162`` rather than imported, for the reason
+# the private tensor helpers below give: coupling family #3 to family #2's private helpers would
+# make an H3 refactor a silent Qwen behaviour change.
+# --------------------------------------------------------------------------------------------------
+
+#: The caption-dropout draw's domain. A domain string of its OWN — sharing H3's
+#: ``"h3-reference-dropout"`` would make a qwen sample's caption decision correlate with an H3
+#: segment's reference decision at the same index, which is a coupling between two families that
+#: have nothing to do with each other and would be invisible in both.
+_CAPTION_DROPOUT_DOMAIN = "qwen-edit-caption-dropout"
+
+#: blake2b digest width, and the divisor that maps a digest onto ``[0, 1)``.
+_DIGEST_BYTES = 8
+_DIGEST_SCALE = float(1 << (8 * _DIGEST_BYTES))
+
+
+def _stable_unit_interval(*parts: object) -> float:
+    """A process-STABLE draw on ``[0.0, 1.0)`` — blake2b, never Python's salted built-in hash.
+
+    ``PYTHONHASHSEED`` is random by default, so a decision built on ``hash()`` reproduces perfectly
+    inside one interpreter and silently differs inside a Modal container: every sample would get a
+    different caption decision than the one the local run showed. blake2b is keyless, deterministic
+    and stdlib.
+    """
+    digest = hashlib.blake2b(digest_size=_DIGEST_BYTES)
+    for part in parts:
+        digest.update(str(part).encode("utf-8"))
+        digest.update(b"\x1f")  # unit separator — keeps ("a", "bc") distinct from ("ab", "c")
+    return int.from_bytes(digest.digest(), "big") / _DIGEST_SCALE
+
+
+def caption_dropout_for(
+    sample_index: int,
+    step: int,
+    *,
+    dropout: float,
+    seed: int,
+) -> bool:
+    """Does THIS ``(sample, step)`` train against the EMPTY caption? A deterministic seeded draw.
+
+    Same inputs, same answer, in this process and in a container — and independent of how many draws
+    came before it, so a resume, a re-shuffle or an added sample does not re-roll the corpus.
+
+    The draw is per ``(sample, step)`` and not per sample, for the reason
+    ``h3_ref.reference_dropout_for`` gives: a per-sample-only draw would freeze each sample into one
+    regime for the whole run, which is the opposite of what dropout is for.
+
+    ⚠ The RATE is the operator's (``qwen_edit.caption_dropout_rate``); there is no default here.
+    ai-toolkit's production recipe names 0.05 — and trained at an effective 0, because its dropout
+    was guarded off under text-embedding caching until ``ab5fef89``. See the config comment blocks.
+    """
+    if not 0.0 <= dropout <= 1.0:
+        raise ValueError(f"invalid dropout {dropout}: must be a probability in [0.0, 1.0].")
+    if dropout <= 0.0:
+        return False
+    if dropout >= 1.0:
+        return True
+    return _stable_unit_interval(_CAPTION_DROPOUT_DOMAIN, seed, sample_index, step) < dropout
+
+
+# --------------------------------------------------------------------------------------------------
 # The batch contract — ``ModelInputs`` plus what a Qwen edit batch has and an LTX one does not.
 # --------------------------------------------------------------------------------------------------
 
@@ -404,6 +482,47 @@ def _lookup(batch: Any, keys: Sequence[str], what: str, *, required: bool = True
         f"QwenEditStrategy.get_data_sources() declares — a source configured but not mapped silently "
         f"drops the whole sample from the index rather than raising."
     )
+
+
+def _batch_int(batch: Any, *keys: str) -> int:
+    """First present key wins, coerced to ``int``. A missing one names every key and the WIRING.
+
+    Used only by the caption-dropout draw, which is why it refuses rather than defaulting: the draw
+    is stateless over ``(sample_index, step)``, so a defaulted 0 would not merely be arbitrary — it
+    would make every sample and every step draw the SAME value, i.e. dropout that is either always
+    on or always off for the whole run, at exactly the rate the operator asked for on the banner.
+    """
+    for key in keys:
+        value = batch.get(key) if isinstance(batch, dict) else getattr(batch, key, None)
+        if value is not None:
+            return int(value.item() if isinstance(value, torch.Tensor) else value)
+    raise ValueError(
+        f"caption dropout is enabled but the batch carries none of {list(keys)}. The draw is "
+        f"stateless over (sample_index, step) — 'idx' is stamped by "
+        f"data/precomputed.PrecomputedDataset (:333) and 'step' by "
+        f"train/qwen_edit_step.build_qwen_edit_step_fn, next to 'sigma'. A batch missing either is "
+        f"a wiring gap, not a value to default."
+    )
+
+
+def _empty_from_payload(payload: Any) -> dict[str, torch.Tensor] | None:
+    """Re-key a v2 text payload's ``empty_prompt_embeds*`` pair onto the names the reader expects.
+
+    Returns ``None`` — never raises — when the pair is absent, so the caller can fall through to the
+    constructor seam and then to the one refusal that names all three sources at once. A v1 payload
+    simply has no pair; that is a cache-age fact, and
+    ``prep/qwen_edit_encode.assert_qwen_edit_dropout_ready`` is what turns it into a $0 refusal.
+    """
+    if not isinstance(payload, dict):
+        return None
+    embeds = payload.get("empty_prompt_embeds")
+    mask = payload.get("empty_prompt_embeds_mask")
+    if not isinstance(embeds, torch.Tensor) or not isinstance(mask, torch.Tensor):
+        return None
+    # Re-keyed rather than read directly: ``_text_payload`` is the ONE reader of this shape, and its
+    # int64-mask / rank / length checks (DIVERGE #2) must apply to the empty pair exactly as they
+    # apply to the caption's. A second reader here would be a second place for those to drift.
+    return {"prompt_embeds": embeds, "prompt_embeds_mask": mask}
 
 
 def _latent_grid(latent: torch.Tensor, name: str) -> tuple[int, int]:
@@ -662,7 +781,13 @@ class QwenEditStrategy(TrainingStrategy):
         blank_slot_fill: which synthetic image fills a gap. Recorded on the resolved slot and passed
             to ``blank_latent_fn``; this module never renders one.
         caption_dropout_rate: P(this sample trains against the EMPTY caption). Requires the empty
-            caption's embeddings — see ``empty_text_conditions``. Zero (the default) is a no-op.
+            caption's embeddings — normally carried by the sample's own text payload as the
+            ``empty_prompt_embeds`` pair (payload version 2), otherwise ``empty_text_conditions``.
+            Zero (the default) is a no-op and leaves the step byte-identical, noise stream included.
+        seed: the run seed (``training.seed``), driving the stateless caption-dropout draw
+            (:func:`caption_dropout_for`). REQUIRED once ``caption_dropout_rate`` is non-zero and
+            refused as ``None`` there: an unseeded draw makes a resumed run diverge from the run it
+            resumed, silently, since the loss curve is identically shaped either way.
         pack_fn: the single transcription of the 2×2 pack, applied when a payload arrives as a
             ``[C, F, H, W]`` latent rather than as rows.
             ``conditioning/qwen_edit_packing.qwen_edit_image_rows`` is the real one; ``None`` (the
@@ -687,6 +812,7 @@ class QwenEditStrategy(TrainingStrategy):
         control_slots: int = 3,
         blank_slot_fill: str = "black",
         caption_dropout_rate: float = 0.0,
+        seed: int | None = None,
         pack_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
         blank_latent_fn: Callable[..., Any] | None = None,
         sigma_fn: Callable[[int], Any] | None = None,
@@ -710,9 +836,19 @@ class QwenEditStrategy(TrainingStrategy):
             raise ValueError(
                 f"invalid caption_dropout_rate {caption_dropout_rate}: expected 0.0..1.0."
             )
+        if caption_dropout_rate > 0.0 and seed is None:
+            raise ValueError(
+                f"caption_dropout_rate={caption_dropout_rate} requires an explicit seed. The draw "
+                f"is STATELESS — blake2b over (domain, seed, sample_index, step) — precisely so it "
+                f"reproduces across a resume and across containers; with no seed there is nothing "
+                f"to reproduce FROM, and a resumed run would train a different set of samples "
+                f"unconditionally while its loss curve looked identical. Pass "
+                f"QwenEditStrategy(seed=config.training.seed)."
+            )
         self.control_slots = control_slots
         self.blank_slot_fill = blank_slot_fill
         self.caption_dropout_rate = caption_dropout_rate
+        self.seed = seed
         self.pack_fn = pack_fn
         self.blank_latent_fn = blank_latent_fn
         self.sigma_fn = sigma_fn
@@ -800,9 +936,7 @@ class QwenEditStrategy(TrainingStrategy):
             grids.append(grid)
         return rows, grids
 
-    def _text(
-        self, batch: Any, batch_size: int, generator: torch.Generator | None
-    ) -> tuple[torch.Tensor, torch.Tensor, bool]:
+    def _text(self, batch: Any, batch_size: int) -> tuple[torch.Tensor, torch.Tensor, bool]:
         """Read the text conditioning and apply the caption-dropout draw.
 
         ⚠ Caption dropout SWAPS the caption for the empty one; it never zeroes the embeddings. A
@@ -810,26 +944,50 @@ class QwenEditStrategy(TrainingStrategy):
         empty string encodes to a specific, non-zero sequence — so zeroing trains the adapter toward
         a point in embedding space the sampler will never visit.
 
-        ⚠ ai-toolkit HARD-DISABLES caption dropout under text-embedding caching
-        (``dataloader_mixins.py:402,417`` — taken on report from the config lane, not re-read here);
-        signet refuses that combination at config load instead. This method therefore never sees a
-        cached-and-dropping config, and the draw below is reachable only on the uncached path.
+        ⚠ The empty caption is the sample's OWN, encoded in prep with the SAME picture blocks and the
+        SAME condition images (``prep/qwen_edit_encode.encode_qwen_edit_text_conditions``, payload
+        version 2). Not a shared text-only tensor: control enters the model twice (DIVERGE #3), and a
+        blank that dropped the VL channel while the VAE channel stayed would train a regime that
+        occurs nowhere at inference.
+
+        The empty payload is looked for in three places, in this order:
+
+          1. ``batch["empty_text_conditions"]`` — the TEST seam, and the escape hatch for a caller
+             that wants to supply one explicitly;
+          2. the sample's own text payload, re-keyed by :func:`_empty_from_payload` — the real path;
+          3. ``self.empty_text_conditions`` — the constructor seam.
+
+        The ``None`` refusal at the end is kept: reaching it means the cache predates version 2, and
+        the guard that is supposed to catch that at $0 is
+        ``prep/qwen_edit_encode.assert_qwen_edit_dropout_ready``, called by the train stage before
+        any weight loads.
         """
         payload = _lookup(batch, QWEN_EDIT_TEXT_BATCH_KEYS, "text condition")
         dropped = False
         if self.caption_dropout_rate > 0.0:
-            draw = torch.rand(1, generator=generator).item()
-            dropped = draw < self.caption_dropout_rate
+            dropped = caption_dropout_for(
+                _batch_int(batch, "idx", "sample_index"),
+                _batch_int(batch, "step"),
+                dropout=self.caption_dropout_rate,
+                seed=int(self.seed),
+            )
             if dropped:
-                empty = batch.get("empty_text_conditions", self.empty_text_conditions)
+                empty = batch.get("empty_text_conditions")
+                if empty is None:
+                    empty = _empty_from_payload(payload)
+                if empty is None:
+                    empty = self.empty_text_conditions
                 if empty is None:
                     raise ValueError(
                         f"caption_dropout_rate={self.caption_dropout_rate} fired for this sample but "
-                        f"no empty-caption conditioning is available (batch key "
-                        f"'empty_text_conditions', or the empty_text_conditions constructor "
-                        f"argument). Dropout SWAPS the caption for the encoded empty string; it does "
-                        f"not zero the embeddings, because zero is not the unconditional embedding "
-                        f"of any text encoder and the sampler never visits it."
+                        f"no empty-caption conditioning is available: the batch carries no "
+                        f"'empty_text_conditions', the sample's own text payload carries no "
+                        f"'empty_prompt_embeds'/'empty_prompt_embeds_mask' pair (a payload written "
+                        f"before text payload version 2), and no empty_text_conditions constructor "
+                        f"argument was given. Dropout SWAPS the caption for the encoded empty "
+                        f"string; it does not zero the embeddings, because zero is not the "
+                        f"unconditional embedding of any text encoder and the sampler never visits "
+                        f"it. Re-run --mode preprocess against this precomputed root."
                     )
                 payload = empty
         embeds, mask = _text_payload(payload, "text conditions")
@@ -861,9 +1019,15 @@ class QwenEditStrategy(TrainingStrategy):
 
         Args:
             batch: a signet nested sample carrying the three ``qwen_edit_`` sources, plus ``sigma``
-                (or an injected ``sigma_fn``) and optionally a fixed ``noise`` tensor.
-            generator: RNG for the noise draw and the caption-dropout draw. ``None`` uses global
-                state — acceptable in a smoke test, never in a reproducible run.
+                (or an injected ``sigma_fn``) and optionally a fixed ``noise`` tensor. When
+                ``caption_dropout_rate`` is non-zero it must also carry ``idx`` and ``step``, which
+                identify the draw.
+            generator: RNG for the NOISE draw only. ``None`` uses global state — acceptable in a
+                smoke test, never in a reproducible run. The caption-dropout draw deliberately does
+                NOT come off this generator (see :func:`caption_dropout_for`): consuming from a
+                shared stream on some steps and not others would re-phase the noise, so enabling
+                dropout would move two levers and let neither be attributed. At a fixed seed the
+                noise stream is byte-identical at rate 0.0 and rate 0.05.
         """
         target_payload = _lookup(batch, QWEN_EDIT_TARGET_BATCH_KEYS, "target image latent")
         target_rows, target_grid = _rows_and_grid(target_payload, "target latents", self.pack_fn)
@@ -929,7 +1093,7 @@ class QwenEditStrategy(TrainingStrategy):
                 f"— it encodes to a real latent and costs its rows like any other control."
             )
 
-        embeds, mask, caption_dropped = self._text(batch, batch_size, generator)
+        embeds, mask, caption_dropped = self._text(batch, batch_size)
 
         # ── (5) loss mask: True over the target PREFIX, False over the control SUFFIX ─────────────
         video_loss_mask = torch.zeros(batch_size, seq_len, dtype=torch.bool, device=self.device)
@@ -1084,7 +1248,7 @@ def _target_stem(batch: Any) -> str:
     # NESTED form — the one PrecomputedDataset actually produces. ``__getitem__`` stores each
     # source's whole payload dict under that source's OUTPUT KEY (``result[output_key] = data``,
     # data/precomputed.py:288), and prep writes ``payload["stem"]``
-    # (prep/qwen_edit_encode.py:923), so the stem arrives nested rather than at the top level.
+    # (prep/qwen_edit_encode.py:933), so the stem arrives nested rather than at the top level.
     #
     # The lookup uses the module's own ``QWEN_EDIT_*_BATCH_KEYS`` tuples rather than the directory
     # names. Those are NOT the same string: ``fns.py:5828`` builds ``data_sources`` as

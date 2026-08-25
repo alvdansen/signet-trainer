@@ -246,7 +246,7 @@ def qwen_edit_render_key(*, checkpoint: str, seed: int, control_ids: Any) -> str
       * ``seed`` — both the base and the adapter column use it, so it identifies the pair.
       * ``control_ids`` — WHICH control images were fed, in slot order. This is the qwen analog of
         H3's ``subject_ids``, and it is positional for a stronger reason: slot index IS the caption's
-        ``ctrl_img_N`` addressing (``conditioning/qwen_edit.py:175-177``), so a reordered control set
+        ``ctrl_img_N`` addressing (``conditioning/qwen_edit.py:177-179``), so a reordered control set
         is a genuinely different request, exactly as D-10-REFORDER holds for H3 references. Order is
         PRESERVED, never sorted.
 

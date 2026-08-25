@@ -165,6 +165,7 @@ __all__ = [
     "QwenEditControlSource",
     "QwenEditPreparedImage",
     "assert_qwen_edit_cache_complete",
+    "assert_qwen_edit_dropout_ready",
     "assert_qwen_edit_encode_device",
     "assert_qwen_edit_vae_encode_input",
     "build_qwen_edit_presentation",
@@ -312,7 +313,16 @@ if set(QWEN_EDIT_BLANK_FILL_RGB) != set(QWEN_EDIT_BLANK_FILLS):
 #: Bumped whenever the text payload gains or loses a field a reader depends on, or whenever the KEY
 #: composition changes. The ``h3_text_payload`` precedent: a reader that finds a version it does not
 #: know REFUSES rather than reading the fields it recognizes.
-QWEN_EDIT_TEXT_PAYLOAD_VERSION: int = 1
+#:
+#: **v1 -> v2 (caption dropout).** Every payload now carries a SECOND encode —
+#: ``empty_prompt_embeds`` / ``empty_prompt_embeds_mask``, the empty caption run through the same
+#: Qwen2.5-VL forward with the SAME picture blocks and the SAME condition images — because
+#: ``conditioning/qwen_edit.QwenEditStrategy`` needs it the moment a dropout draw fires. The version
+#: is part of the cache-key material (:func:`qwen_edit_text_cache_key`), so the bump invalidates
+#: every v1 key and the next ``--mode preprocess`` redoes PHASE A. Nothing pins ``== 1``; the pair
+#: is written UNCONDITIONALLY (never gated on ``caption_dropout_rate``) so its presence is a
+#: property of the cache VERSION and an operator flipping the rate 0 -> 0.05 needs no re-encode.
+QWEN_EDIT_TEXT_PAYLOAD_VERSION: int = 2
 QWEN_EDIT_TEXT_PAYLOAD_VERSION_KEY: str = "qwen_edit_text_payload_version"
 
 #: Where the cache key lives inside the text payload. It is stored rather than encoded in the
@@ -478,7 +488,7 @@ def qwen_edit_blank_image(fill: str, width: int, height: int) -> Any:
     """A solid ``fill``-coloured RGB image — the real pixels behind a blank control slot.
 
     ⛔ **A blank slot is NOT a zero latent.** ``QwenEditStrategy._control_rows`` refuses to
-    synthesize one and says why (``conditioning/qwen_edit.py:785-795``): *"a zero block packs to the
+    synthesize one and says why (``conditioning/qwen_edit.py:921-931``): *"a zero block packs to the
     correct shape and prices the correct number of rows"* and would teach the adapter that an empty
     slot looks like something the encoder never emits. Rendering the fill here and encoding it
     through the same VAE as every other slot is the alternative that docstring names first —
@@ -626,7 +636,7 @@ def qwen_edit_vae_latent_stats(vae: Any) -> tuple[Any, Any]:
     every channel is off by its own mean and its own variance, at exactly the right shape.
 
     Refused rather than defaulted for the same reason ``sigma_fn`` is refused rather than defaulted
-    (``conditioning/qwen_edit.py:747-754``): the wrong answer here is indistinguishable from the
+    (``conditioning/qwen_edit.py:883-890``): the wrong answer here is indistinguishable from the
     right one until a sample renders.
     """
     config = getattr(vae, "config", None)
@@ -895,7 +905,7 @@ def encode_qwen_edit_target_latents(
 
     ``stem`` travels INTO the payload because the control set is matched to the target BY STEM and
     ``QwenEditStrategy`` needs it at train time, when the directories no longer exist
-    (``conditioning/qwen_edit.py:1069-1091``). It is carried, never inferred.
+    (``conditioning/qwen_edit.py:1233-1255``). It is carried, never inferred.
 
     Args:
         prepared: a :class:`QwenEditPreparedImage` at the TARGET canvas, or a raw image (prepared
@@ -1084,7 +1094,7 @@ def encode_qwen_edit_control_latents(
     (the sequence length is a constant of the config, ``qwen_edit_geometry.py:307-311``) and its VAE
     latent is a specific tensor, not the zero one. Encoding it here is what lets the strategy run
     with ``blank_latent_fn=None`` — the alternative its own refusal names first
-    (``conditioning/qwen_edit.py:793-794``).
+    (``conditioning/qwen_edit.py:929-930``).
 
     ⛔ **Slot order is INDEX order and the list is never shortened.** ``slots`` comes from
     :func:`resolve_qwen_edit_control_sources`, i.e. from the reader's own ``resolve_control_slots``,
@@ -1105,7 +1115,7 @@ def encode_qwen_edit_control_latents(
         reads ``data["latents"]`` unconditionally — the ``h3_reference_latents`` precedent
         (``prep/h3_encode.py:811-816``). A consumer that reads the top-level tensor sees ONE control
         where the sample carries three; ``conditioning/qwen_edit._control_entries`` refuses exactly
-        that mistake (``:1034-1060``).
+        that mistake (``:1198-1224``).
     """
     resolved = list(slots)
     images = list(prepared_images)
@@ -1414,89 +1424,127 @@ def encode_qwen_edit_text_conditions(
     harmless only because they are zeros. At batch 1 there is nothing to pad and the mask is
     all-ones; the property is stated so a future batched writer cannot pad with anything else.
 
+    ⚠ **TWO encodes per payload, not one** (payload version 2). The caption is encoded, and then the
+    EMPTY caption is encoded again through the same forward — with the SAME picture blocks and the
+    SAME condition images — into ``empty_prompt_embeds`` / ``empty_prompt_embeds_mask``. That pair is
+    what ``QwenEditStrategy`` substitutes when a caption-dropout draw fires. A shared, text-only
+    blank would have been cheaper and is WRONG here: the control images enter the model twice
+    (DIVERGE #3, ``conditioning/qwen_edit.py``), once through the VAE channel this cache also holds
+    and once through the Qwen2.5-VL channel these embeddings ARE. Dropping the caption is meant to
+    remove the TEXT, so a blank that also drops the picture blocks would train a regime — VL control
+    absent, VAE control present — that occurs nowhere at inference. ai-toolkit's post-``ab5fef89``
+    behaviour is the same shape: its blank path hashes ``control_path``
+    (``dataloader_mixins.py:2100-2112``) and encodes every target with the sample's own control
+    images (``:2247-2274``), i.e. per-sample-with-controls. The one divergence worth naming:
+    ai-toolkit's "blank" is the dataset's TRIGGER WORD when one is set (``:2157-2162``); signet's is
+    the empty string, because signet has no trigger-word concept (no trigger tokens post-SDXL).
+
+    The empty pair is written UNCONDITIONALLY — the encoder does not see ``caption_dropout_rate`` and
+    must not, because a conditionally-present key makes cache CONTENT depend on a TRAINING knob, and
+    flipping that knob later would then silently read a payload that does not carry what it needs.
+
     Returns:
         The ``qwen_edit_conditions/`` payload. ``prompt_embeds`` / ``prompt_embeds_mask`` are the two
-        keys ``conditioning/qwen_edit._text_payload`` reads first (``:561, 571``); the rest is
+        keys ``conditioning/qwen_edit._text_payload`` reads first (``:680, 690``);
+        ``empty_prompt_embeds`` / ``empty_prompt_embeds_mask`` are the dropout pair; the rest is
         provenance, and ``cache_key`` is what :func:`qwen_edit_text_cache_is_current` compares.
     """
     images = list(condition_images)
-    presentation = build_qwen_edit_presentation(caption, len(images))
 
-    inputs = processor(
-        text=[presentation],
-        images=images if images else None,
-        padding=True,
-        return_tensors="pt",
-    )
-    inputs = _processor_inputs_to_dict(inputs)
+    def _encode_one(presentation: str, images: list[Any]) -> tuple[torch.Tensor, torch.Tensor, int]:
+        """One presentation + its images -> ``(embeds [L, dim], mask [L], tokenized_length)``.
 
-    if images:
-        missing = [key for key in ("pixel_values", "image_grid_thw") if inputs.get(key) is None]
-        if missing:
+        Factored so the caption encode and the EMPTY-caption encode are the same code, not two
+        transcriptions of it. The 64-token prefix drop in particular is the half that must not
+        diverge: a blank encoded without it would be a sequence of a different KIND, not merely a
+        different length, and the strategy swaps the two in and out at will.
+        """
+        inputs = processor(
+            text=[presentation],
+            images=images if images else None,
+            padding=True,
+            return_tensors="pt",
+        )
+        inputs = _processor_inputs_to_dict(inputs)
+
+        if images:
+            missing = [key for key in ("pixel_values", "image_grid_thw") if inputs.get(key) is None]
+            if missing:
+                raise RuntimeError(
+                    f"[qwen-edit-encode] {len(images)} condition image(s) were supplied but the "
+                    f"processor returned no {missing}. Qwen-Image-Edit's text encoder is Qwen2.5-VL "
+                    f"and the VISION half is load-bearing — the pipeline passes pixel_values and "
+                    f"image_grid_thw (pipeline_qwenimage_edit_plus.py:266-267), and the measured "
+                    f"checkpoint carries 714 vision tensors for it. A text-only encoder or a "
+                    f"text-only processor in this slot fails downstream as 'mat1 and mat2 shapes "
+                    f"cannot be multiplied (5376x1280 and 3840x1280)', which names a matmul and "
+                    f"never mentions the vision tower."
+                )
+
+        input_ids = inputs.get("input_ids")
+        attention_mask = inputs.get("attention_mask")
+        if input_ids is None or attention_mask is None:
             raise RuntimeError(
-                f"[qwen-edit-encode] {len(images)} condition image(s) were supplied but the "
-                f"processor returned no {missing}. Qwen-Image-Edit's text encoder is Qwen2.5-VL and "
-                f"the VISION half is load-bearing — the pipeline passes pixel_values and "
-                f"image_grid_thw (pipeline_qwenimage_edit_plus.py:266-267), and the measured "
-                f"checkpoint carries 714 vision tensors for it. A text-only encoder or a text-only "
-                f"processor in this slot fails downstream as 'mat1 and mat2 shapes cannot be "
-                f"multiplied (5376x1280 and 3840x1280)', which names a matmul and never mentions "
-                f"the vision tower."
+                "[qwen-edit-encode] the processor returned no input_ids / attention_mask. The "
+                "masked extraction (pipeline_qwenimage_edit_plus.py:220-225) selects valid "
+                "positions with the mask; without it the prefix drop would slice into padding."
+            )
+        tokenized = int(input_ids.shape[-1])
+        if tokenized > int(max_length):
+            raise ValueError(
+                f"[qwen-edit-encode] the presentation tokenizes to {tokenized} token(s), over the "
+                f"tokenizer_max_length of {max_length} (pipeline_qwenimage_edit_plus.py:214; "
+                f"check_inputs refuses beyond it at :381-382). Shorten the caption or reduce the "
+                f"condition-image count — a truncated presentation drops vision blocks off the END, "
+                f"which silently re-addresses ctrl_img_N."
             )
 
-    input_ids = inputs.get("input_ids")
-    attention_mask = inputs.get("attention_mask")
-    if input_ids is None or attention_mask is None:
-        raise RuntimeError(
-            "[qwen-edit-encode] the processor returned no input_ids / attention_mask. The masked "
-            "extraction (pipeline_qwenimage_edit_plus.py:220-225) selects valid positions with the "
-            "mask; without it the prefix drop would slice into padding."
-        )
-    tokenized = int(input_ids.shape[-1])
-    if tokenized > int(max_length):
-        raise ValueError(
-            f"[qwen-edit-encode] the presentation tokenizes to {tokenized} token(s), over the "
-            f"tokenizer_max_length of {max_length} (pipeline_qwenimage_edit_plus.py:214; "
-            f"check_inputs refuses beyond it at :381-382). Shorten the caption or reduce the "
-            f"condition-image count — a truncated presentation drops vision blocks off the END, "
-            f"which silently re-addresses ctrl_img_N."
-        )
+        inputs = {key: _to_device(value, text_encoder) for key, value in inputs.items()}
+        outputs = text_encoder(**inputs, output_hidden_states=True)
 
-    inputs = {key: _to_device(value, text_encoder) for key, value in inputs.items()}
-    outputs = text_encoder(**inputs, output_hidden_states=True)
+        hidden_states = getattr(outputs, "hidden_states", None)
+        if hidden_states is None:
+            raise RuntimeError(
+                "[qwen-edit-encode] the text encoder returned no hidden_states — it must be called "
+                "with output_hidden_states=True (pipeline_qwenimage_edit_plus.py:268). Refusing to "
+                "guess at the conditioning."
+            )
+        # The LAST hidden state (:270). Stated as an index off the end so it cannot be mistaken for
+        # H3's EXPECTED_H3_TEXT_ENCODER_LAYER, which is a specific interior layer out of 64.
+        hidden = hidden_states[-1]
+        if hidden.dim() == 3:
+            hidden = hidden[0]
+        mask = attention_mask.to(hidden.device)
+        if mask.dim() == 2:
+            mask = mask[0]
 
-    hidden_states = getattr(outputs, "hidden_states", None)
-    if hidden_states is None:
-        raise RuntimeError(
-            "[qwen-edit-encode] the text encoder returned no hidden_states — it must be called with "
-            "output_hidden_states=True (pipeline_qwenimage_edit_plus.py:268). Refusing to guess at "
-            "the conditioning."
-        )
-    # The LAST hidden state (:270). Stated as an index off the end so it cannot be mistaken for
-    # H3's EXPECTED_H3_TEXT_ENCODER_LAYER, which is a specific interior layer out of 64.
-    hidden = hidden_states[-1]
-    if hidden.dim() == 3:
-        hidden = hidden[0]
-    mask = attention_mask.to(hidden.device)
-    if mask.dim() == 2:
-        mask = mask[0]
+        selected = hidden[mask.bool()]
+        if int(selected.shape[0]) <= int(drop_idx):
+            raise RuntimeError(
+                f"[qwen-edit-encode] the encoded presentation is {int(selected.shape[0])} valid "
+                f"token(s), which does not survive the {drop_idx}-token prefix drop "
+                f"(pipeline_qwenimage_edit_plus.py:217, applied at :272). The drop removes the "
+                f"system block through '<|im_start|>user\\n'; a sequence this short means the "
+                f"template was not applied, or a different tokenizer is mounted. Refusing to write "
+                f"an empty or negative conditioning."
+            )
+        embeds = selected[int(drop_idx) :].detach().to("cpu")
+        # ⚠ Built as ONES over the KEPT length, exactly as the pipeline does (:273): the mask marks
+        # VALID positions, and at batch 1 every kept position is valid. It is not sliced from the
+        # processor's mask, which covers the pre-drop, pre-selection stream — reusing that one would
+        # mis-align by drop_idx and be undetectable, because the lengths only differ by a constant.
+        attention = torch.ones(int(embeds.shape[0]), dtype=torch.int64)
+        return embeds, attention, tokenized
 
-    selected = hidden[mask.bool()]
-    if int(selected.shape[0]) <= int(drop_idx):
-        raise RuntimeError(
-            f"[qwen-edit-encode] the encoded presentation is {int(selected.shape[0])} valid "
-            f"token(s), which does not survive the {drop_idx}-token prefix drop "
-            f"(pipeline_qwenimage_edit_plus.py:217, applied at :272). The drop removes the system "
-            f"block through '<|im_start|>user\\n'; a sequence this short means the template was not "
-            f"applied, or a different tokenizer is mounted. Refusing to write an empty or negative "
-            f"conditioning."
-        )
-    embeds = selected[int(drop_idx) :].detach().to("cpu")
-    # ⚠ Built as ONES over the KEPT length, exactly as the pipeline does (:273): the mask marks
-    # VALID positions, and at batch 1 every kept position is valid. It is not sliced from the
-    # processor's mask, which covers the pre-drop, pre-selection stream — reusing that one would
-    # mis-align by drop_idx and be undetectable, because the lengths only differ by a constant.
-    attention = torch.ones(int(embeds.shape[0]), dtype=torch.int64)
+    embeds, attention, tokenized = _encode_one(
+        build_qwen_edit_presentation(caption, len(images)), images
+    )
+    # THE SAME picture-block count and THE SAME image list — only the caption text differs. The
+    # kept length may (and normally does) differ between the two, which is why they travel as a
+    # separate pair rather than as one tensor with two rows.
+    empty_embeds, empty_attention, _ = _encode_one(
+        build_qwen_edit_presentation("", len(images)), images
+    )
 
     return {
         QWEN_EDIT_TEXT_PAYLOAD_VERSION_KEY: QWEN_EDIT_TEXT_PAYLOAD_VERSION,
@@ -1504,10 +1552,15 @@ def encode_qwen_edit_text_conditions(
         # The two keys conditioning/qwen_edit._text_payload looks for FIRST (:561, :571).
         "prompt_embeds": embeds.unsqueeze(0),
         "prompt_embeds_mask": attention.unsqueeze(0),
+        # The caption-dropout pair (payload version 2). Re-keyed to the pair above by
+        # ``conditioning/qwen_edit._empty_from_payload`` before the strategy's reader sees it.
+        "empty_prompt_embeds": empty_embeds.unsqueeze(0),
+        "empty_prompt_embeds_mask": empty_attention.unsqueeze(0),
         "n_condition_images": len(images),
         "drop_idx": int(drop_idx),
         "tokenized_length": tokenized,
         "text_length": int(embeds.shape[0]),
+        "empty_text_length": int(empty_embeds.shape[0]),
     }
 
 
@@ -1658,29 +1711,41 @@ def _assert_text_payload(dir_name: str, payload: Any) -> None:
         raise TypeError(
             f"[qwen-edit-encode] {dir_name}/ payloads must be dicts carrying the Qwen2.5-VL "
             f"embeddings and their mask, got {type(payload).__name__}. A bare tensor is refused by "
-            f"conditioning/qwen_edit._text_payload (:576-581) because txt_seq_lens is derived from "
+            f"conditioning/qwen_edit._text_payload (:695-700) because txt_seq_lens is derived from "
             f"the MASK (qwen_image_edit_plus.py:329)."
         )
-    embeds = payload.get("prompt_embeds")
-    mask = payload.get("prompt_embeds_mask")
-    if not isinstance(embeds, torch.Tensor) or not isinstance(mask, torch.Tensor):
-        raise ValueError(
-            f"[qwen-edit-encode] {dir_name}/ payload needs both 'prompt_embeds' and "
-            f"'prompt_embeds_mask' tensors (keys: {sorted(payload)})."
-        )
-    if embeds.dim() != 3 or mask.dim() != 2 or embeds.shape[1] != mask.shape[1]:
-        raise ValueError(
-            f"[qwen-edit-encode] {dir_name}/ expects embeddings [1, L, dim] and mask [1, L], got "
-            f"{tuple(embeds.shape)} and {tuple(mask.shape)}. txt_seq_lens is the mask's SUM, so a "
-            f"length mismatch prices a text stream of one length and attends over another."
-        )
-    if mask.dtype != torch.int64:
-        raise ValueError(
-            f"[qwen-edit-encode] {dir_name}/ mask dtype is {mask.dtype}, expected int64. The "
-            f"transformer casts it to int64 and SUMS it (qwen_image_edit_plus.py:326-329); an "
-            f"additive -inf float mask — the LTX convention — sums to -inf and yields a garbage "
-            f"sequence length instead of an error (DIVERGE #2)."
-        )
+    # Both pairs get the SAME structural check. The empty pair is not optional at version 2: the
+    # strategy substitutes it the instant a dropout draw fires, and a payload missing it would
+    # otherwise surface as a refusal at a random step of a metered run rather than at the write.
+    for embeds_key, mask_key in (
+        ("prompt_embeds", "prompt_embeds_mask"),
+        ("empty_prompt_embeds", "empty_prompt_embeds_mask"),
+    ):
+        embeds = payload.get(embeds_key)
+        mask = payload.get(mask_key)
+        if not isinstance(embeds, torch.Tensor) or not isinstance(mask, torch.Tensor):
+            raise ValueError(
+                f"[qwen-edit-encode] {dir_name}/ payload needs both {embeds_key!r} and "
+                f"{mask_key!r} tensors (keys: {sorted(payload)}). The empty pair is the EMPTY "
+                f"caption encoded with the same picture blocks, and is what caption dropout "
+                f"substitutes; it is written unconditionally at payload version "
+                f"{QWEN_EDIT_TEXT_PAYLOAD_VERSION}."
+            )
+        if embeds.dim() != 3 or mask.dim() != 2 or embeds.shape[1] != mask.shape[1]:
+            raise ValueError(
+                f"[qwen-edit-encode] {dir_name}/ expects {embeds_key} [1, L, dim] and {mask_key} "
+                f"[1, L], got {tuple(embeds.shape)} and {tuple(mask.shape)}. txt_seq_lens is the "
+                f"mask's SUM, so a length mismatch prices a text stream of one length and attends "
+                f"over another. The two pairs' L values may differ from EACH OTHER — the empty "
+                f"caption is a shorter presentation — which is why they are checked pairwise."
+            )
+        if mask.dtype != torch.int64:
+            raise ValueError(
+                f"[qwen-edit-encode] {dir_name}/ {mask_key} dtype is {mask.dtype}, expected int64. "
+                f"The transformer casts it to int64 and SUMS it (qwen_image_edit_plus.py:326-329); "
+                f"an additive -inf float mask — the LTX convention — sums to -inf and yields a "
+                f"garbage sequence length instead of an error (DIVERGE #2)."
+            )
     if not payload.get(_QWEN_EDIT_CACHE_KEY_KEY):
         raise ValueError(
             f"[qwen-edit-encode] {dir_name}/ payload carries no {_QWEN_EDIT_CACHE_KEY_KEY!r}. The "
@@ -1818,6 +1883,75 @@ def assert_qwen_edit_cache_complete(
 
     logger.info("[qwen-edit-encode] cache complete: %s", counts)
     return counts
+
+
+def assert_qwen_edit_dropout_ready(output_root: str | Path) -> int:
+    """THE DROPOUT READER GUARD. Refuse a cache whose text payloads predate the empty-caption pair.
+
+    ⛔ **Nothing else on the train path reads the payload VERSION.**
+    ``conditioning/qwen_edit._text_payload`` reads by KEY, and ``modal/fns.py::qwen_edit_train``
+    builds its ``PrecomputedDataset`` and goes straight to the arch gate without opening a payload.
+    So a v1 tree (written before this pair existed) loads, dry-runs green, passes the cost gate,
+    boots the A100, pays the ~40.9 GiB transformer load + qfloat8 + LoRA inject — and then raises
+    from inside the strategy at whichever step the first dropout draw happens to fire, which at
+    rate 0.05 is somewhere in the first few dozen. That is the same eleven-container-starts failure
+    the config-load refusal was written to avoid; this moves the check back to $0-ish, before any
+    weight is touched.
+
+    It is deliberately NOT folded into :func:`assert_qwen_edit_cache_complete`: that one runs at the
+    end of pre-encode and guards PAIRING, and it must keep passing on a v1 tree that a rate-0 run is
+    entitled to train from unchanged. This one is called by the TRAIN stage, and only when
+    ``caption_dropout_rate > 0``.
+
+    ⚠ Nothing is deleted. A v1 tree is REFUSED, never auto-removed — the ``h3_text_payload`` rule.
+
+    Returns:
+        The number of text payloads checked.
+    """
+    root = Path(output_root)
+    source = root / QWEN_EDIT_CONDITIONS_DIR
+    files = sorted(source.rglob("*.pt")) if source.exists() else []
+    if not files:
+        raise RuntimeError(
+            f"[qwen-edit-encode] {QWEN_EDIT_CONDITIONS_DIR}/ holds ZERO .pt files under {root}, so "
+            f"there is no text conditioning to drop the caption FROM. Run --mode preprocess."
+        )
+
+    for path in files:
+        payload = torch.load(path, map_location="cpu", weights_only=True)
+        version = (
+            int(payload.get(QWEN_EDIT_TEXT_PAYLOAD_VERSION_KEY, -1))
+            if isinstance(payload, dict)
+            else -1
+        )
+        missing = (
+            [
+                key
+                for key in ("empty_prompt_embeds", "empty_prompt_embeds_mask")
+                if not isinstance(payload.get(key), torch.Tensor)
+            ]
+            if isinstance(payload, dict)
+            else ["empty_prompt_embeds", "empty_prompt_embeds_mask"]
+        )
+        if version != QWEN_EDIT_TEXT_PAYLOAD_VERSION or missing:
+            also = f" and is missing {missing}" if missing else ""
+            raise RuntimeError(
+                f"[qwen-edit-encode] caption dropout is ENABLED but {path} is text payload version "
+                f"{version} (expected {QWEN_EDIT_TEXT_PAYLOAD_VERSION}){also}. Dropout SWAPS the "
+                f"caption for the EMPTY caption encoded with this sample's own picture blocks; "
+                f"version 1 payloads predate that pair and carry only the caption. Re-run "
+                f"--mode preprocess against this root — the version is part of the cache-key "
+                f"material, so every payload is a miss and PHASE A redoes itself. Nothing here is "
+                f"deleted. (A run with caption_dropout_rate: 0.0 does NOT need this and is not "
+                f"forced to re-encode.)"
+            )
+
+    logger.info(
+        "[qwen-edit-encode] dropout-ready: %d text payload(s) at version %d carry the empty pair",
+        len(files),
+        QWEN_EDIT_TEXT_PAYLOAD_VERSION,
+    )
+    return len(files)
 
 
 # --------------------------------------------------------------------------------------------------

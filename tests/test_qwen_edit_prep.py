@@ -684,8 +684,9 @@ def test_text_payload_shape_and_prefix_drop(tmp_path: Path) -> None:
     # hidden_states[-1] — the LAST layer, which is what the edit pipeline takes (:270). The stub
     # fills layer i with the value i, so this is a positive identification, not a shape check.
     assert payload["prompt_embeds"].unique().tolist() == [float(encoder.layers - 1)]
-    # The processor saw the presentation, and the VL half was exercised.
-    assert processor.image_counts == [1]
+    # The processor saw the presentation, and the VL half was exercised — TWICE, because payload
+    # version 2 encodes the caption and then the EMPTY caption.
+    assert processor.image_counts == [1, 1]
     assert {"pixel_values", "image_grid_thw"} <= encoder.seen_kwargs[0]
 
     written = qe.write_qwen_edit_precomputed(tmp_path, "img001", text=payload)
@@ -698,6 +699,210 @@ def test_text_payload_shape_and_prefix_drop(tmp_path: Path) -> None:
     )
     assert embeds.shape[1] == mask.shape[1] == kept
     assert mask.dtype == torch.int64
+
+
+# --------------------------------------------------------------------------------------------------
+# 6b. CAPTION DROPOUT — the empty-caption pair, payload version 2.
+# --------------------------------------------------------------------------------------------------
+
+
+def test_the_empty_caption_is_encoded_WITH_the_same_picture_blocks(tmp_path: Path) -> None:
+    """The dropout blank is per-sample and carries the control images, not a shared text-only tensor.
+
+    ⛔ This is the assertion the whole design turns on. Control enters Qwen-Image-Edit TWICE
+    (DIVERGE #3): through the VAE latents the cache also holds, and through the Qwen2.5-VL
+    embeddings these ARE. A text-only blank would drop the VL half while the VAE half stayed — a
+    regime that occurs nowhere at inference — and it would look perfectly healthy: right rank, right
+    dtype, plausible loss. The proof is that the processor saw the SAME number of ``Picture {i}``
+    blocks and the SAME number of images on both calls, and that only the caption text differs.
+    """
+    processor, encoder = _ProcessorStub(tokens=96), _TextEncoderStub(tokens=96)
+    payload = qe.encode_qwen_edit_text_conditions(
+        encoder,
+        processor,
+        "make it red",
+        [_image(384, 384), _image(384, 384)],
+        cache_key="k",
+    )
+
+    assert len(processor.texts) == 2, "payload version 2 is TWO encodes: the caption, and the blank"
+    captioned, blank = processor.texts
+    assert processor.image_counts == [2, 2], "the blank must carry the sample's OWN control images"
+    assert captioned.count("<|image_pad|>") == blank.count("<|image_pad|>") == 2
+    for i in (1, 2):
+        assert qe.QWEN_EDIT_IMG_PROMPT_TEMPLATE.format(i) in blank
+    # The ONLY difference is the caption text.
+    assert "make it red" in captioned and "make it red" not in blank
+    assert blank == qe.build_qwen_edit_presentation("", 2)
+    # And BOTH encodes went through the vision half.
+    assert all({"pixel_values", "image_grid_thw"} <= seen for seen in encoder.seen_kwargs)
+
+    kept = 96 - qe.QWEN_EDIT_PROMPT_TEMPLATE_START_IDX
+    assert tuple(payload["empty_prompt_embeds"].shape) == (1, kept, TEXT_DIM)
+    assert tuple(payload["empty_prompt_embeds_mask"].shape) == (1, kept)
+    assert payload["empty_prompt_embeds_mask"].dtype == torch.int64
+    assert payload["empty_text_length"] == kept
+    assert payload[qe.QWEN_EDIT_TEXT_PAYLOAD_VERSION_KEY] == 2
+
+
+def test_the_empty_pair_survives_the_writer_loader_reader_round_trip(tmp_path: Path) -> None:
+    """Written, re-loaded, and re-keyed — the strategy's OWN reader must accept the empty half."""
+    processor, encoder = _ProcessorStub(tokens=96), _TextEncoderStub(tokens=96)
+    payload = qe.encode_qwen_edit_text_conditions(
+        encoder, processor, "make it red", [_image(384, 384)], cache_key="k"
+    )
+    written = qe.write_qwen_edit_precomputed(tmp_path, "img001", text=payload)
+    loaded = torch.load(written[qe.QWEN_EDIT_CONDITIONS_DIR], weights_only=False)
+
+    from signet_trainer.conditioning.qwen_edit import _empty_from_payload, _text_payload
+
+    empty = _empty_from_payload(loaded)
+    assert empty is not None
+    embeds, mask = _text_payload(empty, "empty text conditions")
+    assert embeds.shape[1] == mask.shape[1] == payload["empty_text_length"]
+    assert mask.dtype == torch.int64
+    # And a payload with no pair returns None rather than raising — the caller falls through to the
+    # constructor seam and then to the ONE refusal that names all three sources.
+    assert _empty_from_payload({k: v for k, v in loaded.items() if "empty" not in k}) is None
+
+
+def test_a_v1_payload_is_NOT_current_after_the_version_bump() -> None:
+    """Even at a matching cache key: the version is what invalidates a pre-dropout cache.
+
+    Without this the incremental gate would keep every v1 payload — the file name is ``<rel>.pt`` in
+    every round — and the empty pair would simply never appear.
+    """
+    key = qe.qwen_edit_text_cache_key(
+        caption="c", controls=["blank:black"], condition_area_px=147456, text_encoder_id="enc"
+    )
+    v2 = {qe.QWEN_EDIT_TEXT_PAYLOAD_VERSION_KEY: 2, "cache_key": key}
+    v1 = {qe.QWEN_EDIT_TEXT_PAYLOAD_VERSION_KEY: 1, "cache_key": key}
+    assert qe.qwen_edit_text_cache_is_current(v2, key) is True
+    assert qe.qwen_edit_text_cache_is_current(v1, key) is False
+
+
+def test_the_version_is_inside_the_cache_key_material() -> None:
+    """The bump must move the KEY too, not only the gate — the re-encode cost, asserted not assumed."""
+    import unittest.mock as mock
+
+    args = {
+        "caption": "c",
+        "controls": ["blank:black"],
+        "condition_area_px": 147456,
+        "text_encoder_id": "enc",
+    }
+    at_v2 = qe.qwen_edit_text_cache_key(**args)
+    with mock.patch.object(qe, "QWEN_EDIT_TEXT_PAYLOAD_VERSION", 1):
+        at_v1 = qe.qwen_edit_text_cache_key(**args)
+    assert at_v1 != at_v2, "a version bump that does not move the key would keep every stale payload"
+
+
+def test_a_payload_missing_the_empty_pair_is_refused_at_the_WRITE() -> None:
+    """The write site is the cheapest place to catch a v1-shaped payload; it is not the only one."""
+    good = {
+        qe.QWEN_EDIT_TEXT_PAYLOAD_VERSION_KEY: qe.QWEN_EDIT_TEXT_PAYLOAD_VERSION,
+        "cache_key": "k",
+        "prompt_embeds": torch.zeros(1, 4, TEXT_DIM),
+        "prompt_embeds_mask": torch.ones(1, 4, dtype=torch.int64),
+        "empty_prompt_embeds": torch.zeros(1, 2, TEXT_DIM),
+        "empty_prompt_embeds_mask": torch.ones(1, 2, dtype=torch.int64),
+    }
+    qe._assert_text_payload(qe.QWEN_EDIT_CONDITIONS_DIR, good)
+    for missing in ("empty_prompt_embeds", "empty_prompt_embeds_mask"):
+        with pytest.raises(ValueError, match="empty_prompt_embeds"):
+            qe._assert_text_payload(
+                qe.QWEN_EDIT_CONDITIONS_DIR, {k: v for k, v in good.items() if k != missing}
+            )
+    # The empty mask gets the SAME int64 / rank checks as the caption's.
+    with pytest.raises(ValueError, match="int64"):
+        qe._assert_text_payload(
+            qe.QWEN_EDIT_CONDITIONS_DIR,
+            {**good, "empty_prompt_embeds_mask": torch.ones(1, 2, dtype=torch.float32)},
+        )
+    with pytest.raises(ValueError, match="empty_prompt_embeds"):
+        qe._assert_text_payload(
+            qe.QWEN_EDIT_CONDITIONS_DIR, {**good, "empty_prompt_embeds": torch.zeros(1, 3, TEXT_DIM)}
+        )
+
+
+def test_the_two_pairs_may_differ_in_LENGTH_and_that_is_legal() -> None:
+    """By design: the empty caption is a shorter presentation. A cross-pair length check would be wrong."""
+    payload = {
+        qe.QWEN_EDIT_TEXT_PAYLOAD_VERSION_KEY: qe.QWEN_EDIT_TEXT_PAYLOAD_VERSION,
+        "cache_key": "k",
+        "prompt_embeds": torch.zeros(1, 40, TEXT_DIM),
+        "prompt_embeds_mask": torch.ones(1, 40, dtype=torch.int64),
+        "empty_prompt_embeds": torch.zeros(1, 7, TEXT_DIM),
+        "empty_prompt_embeds_mask": torch.ones(1, 7, dtype=torch.int64),
+    }
+    qe._assert_text_payload(qe.QWEN_EDIT_CONDITIONS_DIR, payload)
+
+
+def _dropout_ready_text(*, version: int, pair: bool) -> dict:
+    payload = {
+        qe.QWEN_EDIT_TEXT_PAYLOAD_VERSION_KEY: version,
+        "cache_key": "k",
+        "prompt_embeds": torch.zeros(1, 4, TEXT_DIM),
+        "prompt_embeds_mask": torch.ones(1, 4, dtype=torch.int64),
+    }
+    if pair:
+        payload["empty_prompt_embeds"] = torch.zeros(1, 2, TEXT_DIM)
+        payload["empty_prompt_embeds_mask"] = torch.ones(1, 2, dtype=torch.int64)
+    return payload
+
+
+def _write_text_payload(root: Path, rel: str, payload: dict) -> None:
+    """Straight to disk, bypassing ``write_qwen_edit_precomputed`` — a v1 tree predates its assert."""
+    destination = root / qe.QWEN_EDIT_CONDITIONS_DIR / f"{rel}.pt"
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(payload, destination)
+
+
+def test_dropout_ready_passes_on_a_v2_tree(tmp_path: Path) -> None:
+    for rel in ("a", "nested/b"):
+        _write_text_payload(tmp_path, rel, _dropout_ready_text(version=2, pair=True))
+    assert qe.assert_qwen_edit_dropout_ready(tmp_path) == 2
+
+
+def test_dropout_ready_refuses_a_v1_tree_BY_NAME(tmp_path: Path) -> None:
+    """THE READER GUARD. Nothing else on the train path reads the payload version.
+
+    A v1 root under a non-zero rate otherwise loads, dry-runs green, passes the cost gate, boots the
+    A100, pays the ~40.9 GiB load — and raises from inside the strategy at whichever step the first
+    draw fires.
+    """
+    _write_text_payload(tmp_path, "a", _dropout_ready_text(version=2, pair=True))
+    _write_text_payload(tmp_path, "stale", _dropout_ready_text(version=1, pair=False))
+    with pytest.raises(RuntimeError) as excinfo:
+        qe.assert_qwen_edit_dropout_ready(tmp_path)
+    message = str(excinfo.value)
+    assert "stale" in message, "the refusal must name the offending FILE"
+    assert "preprocess" in message, "and say what fixes it"
+
+
+def test_dropout_ready_refuses_a_v2_payload_that_LIES_about_the_pair(tmp_path: Path) -> None:
+    """Version 2 with no pair: the version alone is not the check, and must not be."""
+    _write_text_payload(tmp_path, "a", _dropout_ready_text(version=2, pair=False))
+    with pytest.raises(RuntimeError, match="empty_prompt_embeds"):
+        qe.assert_qwen_edit_dropout_ready(tmp_path)
+
+
+def test_dropout_ready_refuses_an_EMPTY_conditions_dir(tmp_path: Path) -> None:
+    with pytest.raises(RuntimeError, match="ZERO"):
+        qe.assert_qwen_edit_dropout_ready(tmp_path)
+
+
+def test_dropout_ready_is_SEPARATE_from_the_partial_cache_guard(tmp_path: Path) -> None:
+    """A v1 tree must stay trainable at rate 0 — completeness and dropout-readiness are not the same
+    question, and folding them together would force a re-encode on runs that need nothing."""
+    for rel in ("a", "b"):
+        _write_sample(tmp_path, rel, sources=qe.QWEN_EDIT_PRECOMPUTED_DIRS, payload_version=1)
+    # Complete: passes. Dropout-ready: does not.
+    assert qe.assert_qwen_edit_cache_complete(tmp_path) == {
+        name: 2 for name in qe.QWEN_EDIT_PRECOMPUTED_DIRS
+    }
+    with pytest.raises(RuntimeError):
+        qe.assert_qwen_edit_dropout_ready(tmp_path)
 
 
 def test_short_presentation_does_not_survive_the_prefix_drop() -> None:
@@ -729,6 +934,9 @@ def test_text_payload_write_refusals() -> None:
         "cache_key": "k",
         "prompt_embeds": torch.zeros(1, 4, TEXT_DIM),
         "prompt_embeds_mask": torch.ones(1, 4, dtype=torch.int64),
+        # Payload version 2: the empty-caption pair is mandatory at the write.
+        "empty_prompt_embeds": torch.zeros(1, 2, TEXT_DIM),
+        "empty_prompt_embeds_mask": torch.ones(1, 2, dtype=torch.int64),
     }
     qe._assert_text_payload(qe.QWEN_EDIT_CONDITIONS_DIR, good)
     with pytest.raises(ValueError, match="int64"):
@@ -747,7 +955,16 @@ def test_text_payload_write_refusals() -> None:
 # --------------------------------------------------------------------------------------------------
 
 
-def _write_sample(root: Path, rel: str, *, sources: tuple[str, ...]) -> None:
+def _write_sample(
+    root: Path, rel: str, *, sources: tuple[str, ...], payload_version: int | None = None
+) -> None:
+    """Write one sample's three sources. ``payload_version=1`` writes a PRE-DROPOUT text payload.
+
+    The v1 form goes to disk directly, bypassing ``write_qwen_edit_precomputed``: its
+    ``_assert_text_payload`` now demands the empty pair, and a v1 tree is by definition one that
+    predates that assert. Which is the point — a real cache written by an older build looks exactly
+    like this, and the completeness guard must keep accepting it while the dropout guard refuses it.
+    """
     vae = _QwenVaeStub()
     mean, std = _stats(vae)
     target = qe.encode_qwen_edit_target_latents(vae, _prepared(), mean, std, stem=rel)
@@ -757,19 +974,18 @@ def _write_sample(root: Path, rel: str, *, sources: tuple[str, ...]) -> None:
     controls = qe.encode_qwen_edit_control_latents(
         vae, slots, [_prepared()], mean, std, stem=rel, control_slots=1
     )
-    text = {
-        qe.QWEN_EDIT_TEXT_PAYLOAD_VERSION_KEY: qe.QWEN_EDIT_TEXT_PAYLOAD_VERSION,
-        "cache_key": "k",
-        "prompt_embeds": torch.zeros(1, 4, TEXT_DIM),
-        "prompt_embeds_mask": torch.ones(1, 4, dtype=torch.int64),
-    }
+    version = qe.QWEN_EDIT_TEXT_PAYLOAD_VERSION if payload_version is None else int(payload_version)
+    text = _dropout_ready_text(version=version, pair=version >= 2)
+    write_text = qe.QWEN_EDIT_CONDITIONS_DIR in sources
     qe.write_qwen_edit_precomputed(
         root,
         rel,
         target=target if qe.QWEN_EDIT_LATENTS_DIR in sources else None,
         controls=controls if qe.QWEN_EDIT_CONTROL_LATENTS_DIR in sources else None,
-        text=text if qe.QWEN_EDIT_CONDITIONS_DIR in sources else None,
+        text=text if write_text and version >= 2 else None,
     )
+    if write_text and version < 2:
+        _write_text_payload(root, rel, text)
 
 
 def test_complete_cache_passes_and_reports_counts(tmp_path: Path) -> None:
@@ -850,7 +1066,9 @@ def test_components_observe_grad_DISABLED(entry: str) -> None:
     else:
         processor, encoder = _ProcessorStub(), _TextEncoderStub()
         qe.encode_qwen_edit_text_conditions(encoder, processor, "c", [], cache_key="k")
-        assert encoder.grad_enabled_calls == [False]
+        # TWO forwards at payload version 2 — the caption, then the EMPTY caption — and BOTH must
+        # observe grad disabled. The second is the one a partial no-grad guard would miss.
+        assert encoder.grad_enabled_calls == [False, False]
 
 
 def test_mutation_probe_the_guard_is_not_a_tautology(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -44,6 +44,9 @@ from signet_trainer.config.validators import (
 )
 
 EXAMPLE_CONFIG = "configs/qwen_image_edit.example.yaml"
+#: The shipped qwen_edit configs, resolved off THIS file rather than the CWD — the suite is run
+#: from the repo root today, and a relative path is one ``cd`` away from silently skipping.
+CONFIGS = Path(__file__).resolve().parents[1] / "configs"
 
 #: The measured ground truth, transcribed from the live checkpoint enumeration and NOT imported
 #: from the module under test — an import would make this file agree with a wrong list.
@@ -398,47 +401,129 @@ def test_ltx_conditioning_mode_is_refused_under_qwen_edit() -> None:
     assert "conditioning.mode" in str(exc.value)
 
 
-def test_caption_dropout_is_refused_on_this_family_under_EITHER_cache_setting() -> None:
-    """Both settings refuse — and the second half is the one that used to be the bug.
+def test_caption_dropout_LOADS_on_this_family_under_EITHER_cache_setting() -> None:
+    """The INVERSE of what this test used to assert, and the history is the point.
 
-    This test previously asserted that `cache_text_embeddings: false` was an ESCAPE from the
-    dropout refusal, matching a schema message that offered exactly that remedy. Neither was true.
-    That flag's only runtime consumer is the re-encode SKIP in qwen_edit_preprocess
-    (modal/fns.py:5560); it does not switch training to live text encoding, and nothing in the tree
-    ever supplies `empty_text_conditions`. So the "escape" produced a config that loads, dry-runs
-    green, passes the cost gate, boots an A100, pays the ~40.9 GiB load, and dies at the first
-    dropout draw — ten more times under the stage's retry policy.
+    Two earlier forms, both wrong in their day:
 
-    A test that asserts a broken remedy WORKS is worse than no test: it pins the bug in place and
-    reports green while doing it.
+      1. The first refused only under `cache_text_embeddings: true` and offered `false` as the
+         remedy. That remedy did not work — the flag has one runtime consumer, the re-encode SKIP in
+         qwen_edit_preprocess (modal/fns.py:6854), and does not switch training to live text
+         encoding — so following it produced a config that loads, dry-runs green, passes the cost
+         gate, boots an A100, pays the ~40.9 GiB load, and dies at the first dropout draw, ten more
+         times under the stage's retry policy.
+      2. The second refused OUTRIGHT, which was correct while nothing in the tree produced an
+         empty-caption payload.
+
+    Neither is the state now. `prep/qwen_edit_encode` writes the empty-caption pair into every text
+    payload (version 2), the strategy reads it, and `assert_qwen_edit_dropout_ready` proves the cache
+    carries it BEFORE the arch gate. So the rate is a legal config value at either cache setting —
+    the two fields are independent in both directions — and only the RANGE is enforced.
     """
     for caching in (True, False):
-        with pytest.raises((ValidationError, ValueError)) as exc:
-            SignetConfig(
-                **_qwen_payload(
-                    qwen_edit={"caption_dropout_rate": 0.1, "cache_text_embeddings": caching}
-                )
+        cfg = SignetConfig(
+            **_qwen_payload(
+                qwen_edit={"caption_dropout_rate": 0.05, "cache_text_embeddings": caching}
             )
-        message = str(exc.value)
-        assert "empty_text_conditions" in message, (
-            "the refusal must name what is actually missing — an empty-caption payload — rather "
-            "than blame the cache setting"
         )
-        assert "Do NOT reach for cache_text_embeddings: false" in message, (
-            "the refusal must actively steer the operator off the remedy that costs eleven A100 "
-            "container starts"
-        )
+        assert cfg.qwen_edit.caption_dropout_rate == 0.05
+        assert cfg.qwen_edit.cache_text_embeddings is caching
+
+    # 0.0 stays legal and is the shipped value; the range is still closed at both ends.
+    assert SignetConfig(**_qwen_payload(qwen_edit={"caption_dropout_rate": 0.0})).qwen_edit.caption_dropout_rate == 0.0
+    assert SignetConfig(**_qwen_payload(qwen_edit={"caption_dropout_rate": 1.0})).qwen_edit.caption_dropout_rate == 1.0
+    for bad in (-0.01, 1.01):
+        with pytest.raises((ValidationError, ValueError)):
+            SignetConfig(**_qwen_payload(qwen_edit={"caption_dropout_rate": bad}))
+
+
+def test_the_shipped_configs_still_declare_dropout_OFF() -> None:
+    """Landing the capability must not have changed what the proven chains train at.
+
+    The reason to keep 0.0 is unchanged by the code being there: the three house chains trained at an
+    effective 0, and matching the WRITTEN recipe instead of the MEASURED behaviour is the trap the
+    timestep_type finding already documented. Raising it is now a one-line config edit — which is the
+    point — but it is a departure and must be taken deliberately.
+    """
+    for name in ("qwen_edit_phase1.yaml", "qwen_edit_embe_proof.yaml"):
+        cfg = load_config(str(CONFIGS / name))
+        assert cfg.qwen_edit.caption_dropout_rate == 0.0, f"{name} must ship dropout OFF"
 
 
 def test_cache_text_embeddings_declares_that_it_has_no_training_side_effect() -> None:
     """The knob is preprocess-scoped; its description must say so, because its name does not.
 
     `cache_text_embeddings` reads as a training switch and is not one. That gap is what made the
-    old dropout remedy plausible enough to ship.
+    old dropout remedy plausible enough to ship, and it is also why the field must go on saying —
+    now that dropout is live — that it has nothing to do with dropout in EITHER direction.
     """
     description = QwenEditConfig.model_fields["cache_text_embeddings"].description or ""
     assert "does NOT switch training to live text encoding" in description
     assert "qwen_edit_preprocess" in description
+    assert "NOTHING to do with caption_dropout_rate" in description
+
+
+def test_the_dropout_field_declares_the_version_2_cache_requirement() -> None:
+    """The one thing a config-time reader cannot see from the value: it needs a v2 precomputed root."""
+    description = QwenEditConfig.model_fields["caption_dropout_rate"].description or ""
+    assert "assert_qwen_edit_dropout_ready" in description
+    assert "version 2" in description
+    assert "ZERO FOOTPRINT" not in description, "the field has a consumer now; the docs must say so"
+
+
+# ======================================================================================
+# The dry run — the $0 gate an operator reads before spending anything.
+# ======================================================================================
+
+
+def _phase1_at(rate: float):  # noqa: ANN202
+    payload = load_config(str(CONFIGS / "qwen_edit_phase1.yaml")).model_dump()
+    payload["qwen_edit"]["caption_dropout_rate"] = rate
+    return SignetConfig(**payload)
+
+
+def test_the_shipped_config_LOADS_with_dropout_overridden_to_the_recipe_value() -> None:
+    """The whole point of landing this: 0.05 is now a config edit, not an unsupported setting."""
+    assert _phase1_at(0.05).qwen_edit.caption_dropout_rate == 0.05
+
+
+def test_the_packed_ROW_BUDGET_is_identical_at_dropout_0_and_0_05() -> None:
+    """⛔ Dropout must not move a single packed row, and this is where that is proved cheaply.
+
+    A dropped step swaps one TEXT tensor for another; the image stream is untouched. If the budget
+    ever moved with the rate it would mean the swap had reached the packed sequence, which is a
+    different (and wrong) implementation — and it would move the OOM boundary with it.
+    """
+    from signet_trainer.dryrun.shapes import assert_qwen_edit_row_budget, build_qwen_edit_dryrun_inputs
+
+    off, on = assert_qwen_edit_row_budget(_phase1_at(0.0)), assert_qwen_edit_row_budget(_phase1_at(0.05))
+    assert off.layout == on.layout
+    assert off.layout.describe() == on.layout.describe()
+
+    a, b = build_qwen_edit_dryrun_inputs(_phase1_at(0.0)), build_qwen_edit_dryrun_inputs(_phase1_at(0.05))
+    assert a.video.latent.shape == b.video.latent.shape
+    assert (a.target_seq_len, a.control_seq_len, a.img_shapes) == (
+        b.target_seq_len,
+        b.control_seq_len,
+        b.img_shapes,
+    )
+
+
+def test_the_dryrun_banner_REPORTS_the_dropout_rate() -> None:
+    """A training-behaviour knob whose written value and realized behaviour parted company upstream
+    must be visible on the last line before spend — even though it moves no number on that line."""
+    from signet_trainer.dryrun.shapes import _qwen_edit_ok_banner, assert_qwen_edit_row_budget
+
+    lines = {}
+    for rate in (0.0, 0.05):
+        cfg = _phase1_at(rate)
+        lines[rate] = _qwen_edit_ok_banner(cfg, assert_qwen_edit_row_budget(cfg))
+    assert "caption_dropout=0" in lines[0.0]
+    assert "caption_dropout=0.05" in lines[0.05]
+    # Everything EXCEPT that clause is byte-identical — the rate is reported, not priced.
+    assert lines[0.0].replace("caption_dropout=0,", "") == lines[0.05].replace(
+        "caption_dropout=0.05,", ""
+    )
 
 
 def test_row_ceiling_refuses_only_when_someone_measured_one() -> None:

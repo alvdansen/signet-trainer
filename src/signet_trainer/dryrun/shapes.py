@@ -784,11 +784,21 @@ def build_qwen_edit_dryrun_inputs(
 
     ⚠ DECLARED GAP, so it is not mistaken for coverage: this builds the ``QwenEditModelInputs``
     directly rather than driving ``QwenEditStrategy.prepare_training_inputs``, because that entry
-    point consumes a real dataloader batch and the qwen_edit prep pass (``qwen_edit_latents/``,
-    ``qwen_edit_control_latents/``, ``qwen_edit_conditions/``) does not exist yet. The slot plan
-    already goes through the strategy's own ``resolve_control_slots``. When the prep pass lands,
-    re-point this at the strategy the way the H3 arm calls ``build_h3_packed_batch`` — until then
+    point consumes a real dataloader batch — the three ``qwen_edit_`` precomputed sources, plus
+    ``sigma`` / ``idx`` / ``step`` — and this arm has no data. (``prep/qwen_edit_encode`` DOES exist
+    now; what is absent here is a batch, not the pass that fills one.) The slot plan already goes
+    through the strategy's own ``resolve_control_slots``. Re-point this at the strategy the way the
+    H3 arm calls ``build_h3_packed_batch`` when a synthetic batch is worth building — until then
     this gate proves GEOMETRY, POLARITY and MASKING, and does not prove batch-key wiring.
+
+    ⚠ SECOND DECLARED GAP, in the same spirit: ``caption_dropped`` is pinned ``False`` below, so
+    this arm exercises the CAPTIONED geometry and never the dropped one — and it cannot be otherwise
+    without a batch, since the draw is stateless over ``(idx, step, seed)`` and there is no sample
+    here to identify. That gap is narrow by construction rather than by luck: a dropped step swaps
+    one text tensor for another and changes NO packed image row, so the row budget this arm prices
+    is the same budget either way. What it does change is the realized ``txt_seq_lens`` (the empty
+    caption is shorter), which the banner's ``n_text`` figure — the config's
+    ``prompt_tokens_estimate``, not a realized length — never claimed to track in the first place.
     """
     budget = _qwen_edit_budget(cfg) if budget is None else budget
     layout = budget.layout
@@ -852,6 +862,9 @@ def build_qwen_edit_dryrun_inputs(
         control_slot_rows=tuple(layout.per_slot for _ in slots),
         img_shapes=_qwen_edit_img_shapes(cfg),
         txt_seq_lens=(int(context_mask.sum()),),
+        # The CAPTIONED case — see the second declared gap in the docstring. Not a claim that
+        # dropout is off for the run; a statement that this arm prices the captioned geometry, which
+        # a dropped step does not change.
         caption_dropped=False,
     )
 
@@ -1087,7 +1100,13 @@ def _assert_qwen_edit_contract(cfg: SignetConfig, mi: ModelInputs) -> None:
 
 
 def _qwen_edit_ok_banner(cfg: SignetConfig, budget: QwenEditDryrunBudget) -> str:
-    """The qwen_edit OK line: geometry, the packed breakdown, the slot plan, and the ceiling STATE.
+    """The qwen_edit OK line: geometry, packed breakdown, slot plan, caption dropout, ceiling STATE.
+
+    ``caption_dropout`` is reported even though it moves NO number on this line — the packed rows
+    are identical at 0.0 and 0.05, because a dropped step swaps one text tensor for another and
+    changes no image row. It is here because it is a training-behaviour knob whose written value and
+    realized behaviour parted company upstream (ai-toolkit's guard, removed in ``ab5fef89``), and the
+    dry run is the last place before spend where the operator sees what the run will actually do.
 
     ⚠ The ceiling clause is required to read ``ceiling=DISABLED (unmeasured)`` when no ceiling was
     declared, and to print NO headroom number in that state. A headroom figure is read as reassurance
@@ -1108,6 +1127,7 @@ def _qwen_edit_ok_banner(cfg: SignetConfig, budget: QwenEditDryrunBudget) -> str
         f"{budget.layout.control_slots} slot(s) at {cfg.qwen_edit.control_area_px} px "
         f"(blank fill '{cfg.qwen_edit.blank_slot_fill}'), rank/alpha "
         f"{cfg.lora.rank}/{cfg.lora.alpha} lock={cfg.qwen_edit.rank_alpha_lock}, "
+        f"caption_dropout={cfg.qwen_edit.caption_dropout_rate:g}, "
         f"{ceiling}. Zero GPU, zero Modal spend."
     )
 
