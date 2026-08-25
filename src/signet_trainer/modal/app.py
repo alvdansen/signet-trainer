@@ -527,7 +527,9 @@ qwen_gpu_image = (
 # ``config/sources.py`` avoid 3.11-only syntax (``StrEnum``) — the family's own runtime is 3.10.
 #
 # ⛔⛔ THE PYDANTIC COLLISION, and why ``wan_train`` is a THREADED-PARAMETER stage. train_kohya.py:37
-# pins ``pydantic==1.10.13`` into this image, AFTER musubi's own ``requirements.txt``; signet's
+# pins ``pydantic==1.10.13`` into this image, AFTER musubi's own dependency install (that install
+# was ``requirements.txt`` in train_kohya.py's era; at the pinned SHA it is ``pyproject.toml`` —
+# do not grep for a requirements.txt, upstream deleted it in 15ae2ed, 2025-06-02); signet's
 # ``config/load.load_config_from_text`` needs ``pydantic>=2.10.4``. One interpreter cannot carry
 # both, so this image DELIBERATELY does NOT declare the config-loader closure that
 # ``download_image`` / ``h3_gpu_image`` / ``qwen_gpu_image`` all carry, and ``modal/fns.wan_train``
@@ -603,28 +605,58 @@ wan_musubi_image = (
     .env({"HF_HUB_CACHE": "/cache/cache/"})
     .apt_install("git", "ffmpeg", "python3-opencv")
     # ⚠ DELIBERATE DEVIATION from the transcription, and the gate caught it rather than a reviewer.
-    # train_kohya.py:29 pre-installs ``transformers>=4.46.0`` BEFORE musubi's own requirements.txt.
-    # That floating range is exactly what ``tests/test_modal_gpu_image.py::
+    # train_kohya.py:29 pre-installs ``transformers>=4.46.0`` BEFORE musubi's own dependency
+    # install. That floating range is exactly what ``tests/test_modal_gpu_image.py::
     # test_h3_transformers_pin_is_a_literal_version`` bans repo-wide, and its reason applies here
     # verbatim: a range decides a conditioning-critical version at BUILD time, by whatever the
     # resolver picked that day, so the image that trains an adapter need not be the image that
-    # renders it. The other families answer that with a literal ``==`` pin; this one CANNOT, because
-    # no transformers version has been measured for musubi in this program and inventing a number
-    # to satisfy a gate is worse than the gate firing. So the pre-install is DROPPED and musubi's
-    # own ``requirements.txt`` — installed below, from the checkout — is left as the single
-    # authority on its own dependency. That makes the build's reproducibility rest entirely on
-    # MUSUBI_TUNER_COMMIT_SHA, which is precisely the property the ⛔⛔⛔ banner above demands and
-    # ``_wan_config_gaps`` gap (6) refuses to dispatch without.
+    # renders it. The other families answer that with a literal ``==`` pin; this one does not need
+    # one, and the reason has CHANGED since this comment was written. It used to be that no
+    # transformers version had been measured for musubi, so inventing a number to satisfy a gate
+    # was worse than the gate firing. At the pinned SHA the checkout states its own literal:
+    # ``pyproject.toml`` carries ``transformers==4.57.6``. So the pre-install stays DROPPED and
+    # musubi's ``pyproject.toml`` — installed below, from the checkout — is left as the single
+    # authority on its own dependencies.
+    #
+    # WHAT THAT LEAVES FLOATING, named rather than implied, because "reproducibility rests entirely
+    # on MUSUBI_TUNER_COMMIT_SHA" was a stronger claim than the pyproject supports:
+    #   * ``bitsandbytes`` is UNPINNED there (the retired requirements.txt had ``==0.45.4``), and
+    #     ``pillow>=11.3.0`` is a floor, not a pin;
+    #   * torch/torchvision come from the cu124 index on the line above, which tops out at 2.6.0 /
+    #     0.21.0 for cp310 — fixed in practice, not by a pin;
+    #   * ``hf_transfer`` and ``albumentations`` drag their own transitives.
+    # One of those is a live fragility rather than a note: bitsandbytes declares a floating
+    # ``torch<3,>=2.4``. If upstream raises that floor past 2.6 there is no cu124 wheel left to
+    # satisfy it, pip falls back to default PyPI (cu128+), and this image ends up with a torch
+    # mismatched against the ``torchvision 0.21.0+cu124`` installed here. The lever is a
+    # ``bitsandbytes==0.50.1`` pin, DELIBERATELY not taken in this change — one change per PR.
+    # MUSUBI_TUNER_COMMIT_SHA still carries everything else, which is precisely the property the
+    # ⛔⛔⛔ banner above demands and ``_wan_config_gaps`` gap (6) refuses to dispatch without.
     .pip_install("huggingface_hub")
     .run_commands(
         f"git clone https://github.com/kohya-ss/musubi-tuner.git {MUSUBI_TUNER_ROOT}",
         _MUSUBI_CHECKOUT_COMMAND,
         f"cd {MUSUBI_TUNER_ROOT} && pip3 install torch torchvision "
         "--index-url https://download.pytorch.org/whl/cu124",
-        f"cd {MUSUBI_TUNER_ROOT} && pip3 install -r requirements.txt",
+        # ``-e .``, upstream's own documented install (README at the pinned SHA: torch/torchvision
+        # from the cu124 index first, then ``pip install -e .``). NOT ``-r requirements.txt``: that
+        # file was deleted upstream in 15ae2ed ("fix: use editable install", 2025-06-02) and does
+        # not exist at MUSUBI_TUNER_COMMIT_SHA, so this step failed with "No such file or
+        # directory" and — because Modal builds every image in the app graph before the local
+        # entrypoint runs — took ``modal run`` down for EVERY family, not just wan. Editable is
+        # also the house LTX precedent (``-e packages/ltx-*`` above) and is what makes the root
+        # ``wan_*.py`` re-export shims resolve ``musubi_tuner.*`` at all.
+        f"cd {MUSUBI_TUNER_ROOT} && pip3 install -e .",
     )
-    # ⛔ pydantic 1.10.13 — musubi's pin, and the reason this image cannot load a SignetConfig. See
-    # the ⛔⛔ banner. ``albumentations==1.4.3`` and ``hf_transfer`` are likewise transcribed.
+    # ⛔ pydantic 1.10.13 — train_kohya.py:37's OWN pin, not musubi's, and the attribution matters
+    # enough to correct in place: nothing at the pinned SHA asks for pydantic. It is absent from
+    # ``pyproject.toml``'s dependencies, it was absent from the retired ``requirements.txt`` too,
+    # and no musubi module imports it. The pin is transcribed from the house recipe as-is and is
+    # LEFT AS-IS here — it is still the reason this image cannot load a SignetConfig (see the ⛔⛔
+    # banner), because the interpreter carries pydantic 1.x whoever asked for it. Whether the
+    # threaded-parameter design should survive the corrected attribution is a DESIGN question,
+    # filed as an issue rather than answered in this change.
+    # ``albumentations==1.4.3`` and ``hf_transfer`` are likewise transcribed.
     .pip_install("pydantic==1.10.13", "hf_transfer", "albumentations==1.4.3")
     .env({"HF_HUB_ENABLE_HF_TRANSFER": "1"})
     # CODE ONLY: the signet package, for ``signet_trainer.modal.app`` (imported by fns.py at module
