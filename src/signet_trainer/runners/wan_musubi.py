@@ -14,8 +14,10 @@ does not exist and cannot:
     train_kohya.py:37   .pip_install("pydantic==1.10.13", "hf_transfer")
     pyproject.toml      [project.dependencies]  pydantic>=2.10.4
 
-The house recipe pins **pydantic 1.10.13** into the image, AFTER musubi's own
-``requirements.txt``, and signet's ``config/load.load_config_from_text`` needs pydantic **v2**. One
+The house recipe pins **pydantic 1.10.13** into the image, AFTER musubi's own dependency install
+(``requirements.txt`` in train_kohya.py's era; ``pyproject.toml`` at the pinned SHA — the file is
+gone upstream, do not grep for it), and signet's ``config/load.load_config_from_text`` needs
+pydantic **v2**. One
 interpreter cannot carry both. That single line is why ``modal/fns.wan_train`` is a
 THREADED-PARAMETER stage (the ``h3_preprocess`` shape) rather than a ``config_yaml: str`` stage (the
 ``train`` / ``h3_train`` / ``qwen_edit_train`` shape): it never loads a ``SignetConfig``
@@ -23,9 +25,13 @@ in-container, so it never touches pydantic at all. Adding a pydantic import anyw
 module's closure breaks the stage inside a metered container, at the first statement, for a reason
 that is invisible from a laptop where both versions resolve fine.
 
-[UNVERIFIED] WHY musubi wants pydantic 1.x is not established here — the pin is TRANSCRIBED from the
-house recipe, not re-derived, and this pass performs zero downloads. What IS established is that the
-two pins are mutually exclusive, which is all the design decision needs.
+WHY musubi wants pydantic 1.x was carried here as [UNVERIFIED]; reading the pinned SHA answers it —
+musubi does NOT want it. ``pydantic`` appears nowhere in its ``pyproject.toml`` dependencies (nor in
+the requirements.txt that preceded it) and no musubi module imports it. The pin is
+train_kohya.py:37's own, TRANSCRIBED from the house recipe rather than re-derived. What that does
+not change is the constraint this module lives under: the pin is still in the image, so the two are
+still mutually exclusive on one interpreter, which is all the design decision needs. Whether the
+design should change now that the attribution is corrected is filed as an issue, not decided here.
 
 THE RECIPE IS LOCKED HERE, NOT IN THE CONFIG, and that is the ``QWEN_EDIT_RENDER_RECIPE`` precedent
 rather than a shortcut. Every value in :data:`WAN_MUSUBI_RECIPE` is transcribed line-for-line from

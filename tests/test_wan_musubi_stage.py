@@ -329,6 +329,39 @@ def test_the_stage_checks_every_subprocess_return_code() -> None:
         )
 
 
+def test_the_cold_path_probe_names_musubi_tuner_when_the_editable_install_did_not_take(
+    monkeypatch, tmp_path
+) -> None:
+    """A checkout whose ``pip install -e .`` never ran is INVISIBLE to the scripts-exist check.
+
+    This is the failure that shipped, not a hypothetical: ``wan_musubi_image`` ran
+    ``pip3 install -r requirements.txt`` against a SHA where that file does not exist. At the
+    pinned SHA the root ``wan_*.py`` entry points are one-line re-exports of ``musubi_tuner.*``
+    (upstream's src layout), so every ``is_file()`` in the probe passes on a bare clone and the
+    ModuleNotFoundError surfaces from inside the subprocess, on a billing A100. The probe therefore
+    asks ``importlib.util.find_spec`` too, and the raise must NAME the module — an operator reading
+    a container log needs "musubi_tuner is not importable", not a missing-script message that is
+    false.
+    """
+    import importlib.util
+
+    from signet_trainer.modal import fns
+
+    root = tmp_path / "musubi-tuner"
+    root.mkdir()
+    for script in ("wan_cache_latents.py", "wan_cache_text_encoder_outputs.py", "wan_train_network.py"):
+        (root / script).write_text("from musubi_tuner.wan_train_network import main\n", encoding="utf-8")
+
+    monkeypatch.setattr(importlib.util, "find_spec", lambda _name: None)
+    with pytest.raises(RuntimeError) as excinfo:
+        fns._wan_cold_path_probe("wan", str(root))
+
+    assert "musubi_tuner" in str(excinfo.value), (
+        "the probe raised without naming the module that is missing — the reader cannot tell an "
+        "uninstalled musubi from a renamed script"
+    )
+
+
 # ==================================================================================================
 # (3) The gap fence — both directions
 # ==================================================================================================
