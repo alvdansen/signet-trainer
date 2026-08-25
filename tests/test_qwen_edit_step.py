@@ -519,7 +519,7 @@ def test_batch_above_one_is_refused_and_names_the_strategy_seam() -> None:
     ).read_text(encoding="utf-8")
     assert "realized batch size is" in source
     assert "_masked_velocity_loss" in source
-    assert "qwen_edit.py:627-639" in source
+    assert "qwen_edit.py:746-758" in source
 
 
 def test_a_strategy_loop_device_split_is_refused_by_name() -> None:
@@ -610,6 +610,110 @@ def test_the_hooks_match_the_loops_own_step_fn_signature() -> None:
     kwonly = [n for n, p in params.items() if p.kind is p.KEYWORD_ONLY]
     assert len(positional) == 4  # model, batch, schedule, rng
     assert kwonly == ["device", "dtype"]
+
+
+# ======================================================================================
+# 6b. Caption dropout — the batch stamp, and the counter that makes the lever visible
+#
+# Deliberately driven through the BARE ``TinyQwenEdit`` rather than ``_lora_model()``: what is under
+# test is the step's own bookkeeping, and routing it through PEFT would couple these to an optional
+# dependency for nothing.
+# ======================================================================================
+
+EMPTY_TOKENS = 3  # != TEXT_TOKENS — the empty caption is a SHORTER presentation
+
+
+def _dropout_batch(seed: int = 0, *, idx: int = 0) -> dict:
+    batch = _fixed_batch(seed)
+    g = torch.Generator().manual_seed(seed + 1)
+    batch["qwen_edit_conditions"] = {
+        "prompt_embeds": torch.randn(1, TEXT_TOKENS, TEXT_DIM, generator=g),
+        "prompt_embeds_mask": torch.ones(1, TEXT_TOKENS, dtype=torch.int64),
+        "empty_prompt_embeds": torch.randn(1, EMPTY_TOKENS, TEXT_DIM, generator=g),
+        "empty_prompt_embeds_mask": torch.ones(1, EMPTY_TOKENS, dtype=torch.int64),
+    }
+    # ``idx`` is what PrecomputedDataset stamps (data/precomputed.py:333); ``step`` is the step's own.
+    batch["idx"] = idx
+    return batch
+
+
+def test_the_step_stamps_step_onto_the_batch_the_STRATEGY_sees() -> None:
+    """The strategy's dropout draw consumes it, so an unstamped batch is a silent wiring gap.
+
+    ⚠ Observed on the batch the STRATEGY received, not on the caller's: ``qwen_edit_to_device``
+    returns a NEW dict, so a stamp written onto the caller's object would be invisible to the
+    strategy while looking correct from the test — the exact shape of the bug this pins.
+
+    ``step`` in particular must ADVANCE. The counter test below would still pass with ``step`` frozen
+    at 1, because the ``(idx, seed)`` half alone would decide every draw; a frozen step is what makes
+    each sample take one regime for the whole run, which is the opposite of what dropout is for.
+    """
+
+    class _Spy(QwenEditStrategy):
+        def __init__(self) -> None:
+            super().__init__(control_slots=1, device="cpu", dtype=torch.float32)
+            self.seen: list[dict] = []
+
+        def prepare_training_inputs(self, batch, **kwargs):  # noqa: ANN001, ANN003, ANN201
+            self.seen.append({"step": batch.get("step"), "sigma": batch.get("sigma")})
+            return super().prepare_training_inputs(batch, **kwargs)
+
+    strategy = _Spy()
+    step_fn = build_qwen_edit_step_fn(strategy, seed=42)
+    for _ in range(3):
+        step_fn(
+            TinyQwenEdit(),
+            _dropout_batch(),
+            None,
+            np.random.default_rng(42),
+            device="cpu",
+            dtype=torch.float32,
+        )
+    assert [s["step"] for s in strategy.seen] == [1, 2, 3]
+    assert all(s["sigma"] is not None for s in strategy.seen)
+
+
+def test_the_dropped_step_counter_reads_K_at_rate_ONE_over_K_steps(capsys) -> None:
+    """``QwenEditModelInputs.caption_dropped`` existed and NOTHING read it — a lever with no artifact.
+
+    At rate 1.0 every step drops, so the counter and the printed tally are both exactly K.
+    """
+    strategy = QwenEditStrategy(
+        control_slots=1, caption_dropout_rate=1.0, seed=42, device="cpu", dtype=torch.float32
+    )
+    step_fn = build_qwen_edit_step_fn(strategy, seed=42)
+    model = TinyQwenEdit()
+    for step in range(1, 6):
+        step_fn(model, _dropout_batch(idx=step), None, np.random.default_rng(42), device="cpu", dtype=torch.float32)
+        assert step_fn.state["caption_dropped"] == step
+    assert step_fn.state["steps"] == 5
+    printed = capsys.readouterr().out
+    assert "caption dropped — 5/5" in printed
+    assert "target rate 1" in printed
+
+
+def test_a_rate_zero_run_counts_nothing_and_prints_nothing(capsys) -> None:
+    """The inert default must stay inert, log included: a rate-0 run is byte-identical."""
+    step_fn = build_qwen_edit_step_fn(_strategy(), seed=42)
+    model = TinyQwenEdit()
+    for _ in range(5):
+        step_fn(model, _dropout_batch(), None, np.random.default_rng(42), device="cpu", dtype=torch.float32)
+    assert step_fn.state["caption_dropped"] == 0
+    assert "caption dropped" not in capsys.readouterr().out
+
+
+def test_a_partial_rate_lands_strictly_between_and_the_counter_agrees(capsys) -> None:
+    """Neither always-on nor always-off — which is what a defaulted idx/step would have produced."""
+    strategy = QwenEditStrategy(
+        control_slots=1, caption_dropout_rate=0.5, seed=42, device="cpu", dtype=torch.float32
+    )
+    step_fn = build_qwen_edit_step_fn(strategy, seed=42)
+    model = TinyQwenEdit()
+    for step in range(40):
+        step_fn(model, _dropout_batch(idx=step % 7), None, np.random.default_rng(42), device="cpu", dtype=torch.float32)
+    dropped = step_fn.state["caption_dropped"]
+    assert 0 < dropped < 40, dropped
+    assert capsys.readouterr().out.count("caption dropped") == dropped
 
 
 # ======================================================================================

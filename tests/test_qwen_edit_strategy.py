@@ -407,6 +407,254 @@ def test_row_ceiling_refuses_an_over_budget_pack() -> None:
 
 
 # ======================================================================================
+# Caption dropout — the STATELESS draw, and the swap it performs
+#
+# Zero coverage existed here before: the field was refused at config load, so nothing ever
+# constructed a dropping strategy. Every assertion below is on BEHAVIOUR (which tensor came out,
+# which decision was made), never on the shape of the source.
+# ======================================================================================
+
+EMPTY_TOKENS = 11  # deliberately != TEXT_TOKENS: the empty caption is a SHORTER presentation
+
+
+def _text_pair(*, caption_fill: float = 1.0, empty_fill: float = -1.0) -> dict:
+    """A v2 text payload whose two halves are distinguishable BY VALUE and by LENGTH."""
+    return {
+        "prompt_embeds": torch.full((1, TEXT_TOKENS, 3584), caption_fill),
+        "prompt_embeds_mask": torch.ones(1, TEXT_TOKENS, dtype=torch.int64),
+        "empty_prompt_embeds": torch.full((1, EMPTY_TOKENS, 3584), empty_fill),
+        "empty_prompt_embeds_mask": torch.ones(1, EMPTY_TOKENS, dtype=torch.int64),
+    }
+
+
+def _dropout_batch(*, idx: int = 0, step: int = 1, **over) -> dict:
+    batch = _batch(qwen_edit_conditions=_text_pair())
+    batch["idx"] = idx
+    batch["step"] = step
+    batch.update(over)
+    return batch
+
+
+def test_rate_zero_never_swaps_and_never_needs_a_seed() -> None:
+    """The default is inert: no seed required, the caption's own tensor comes through, flag False."""
+    inputs = _strategy(caption_dropout_rate=0.0).prepare_training_inputs(_dropout_batch())
+    assert inputs.caption_dropped is False
+    assert float(inputs.video.context.unique().item()) == 1.0
+    assert inputs.txt_seq_lens == (TEXT_TOKENS,)
+
+
+def test_rate_one_swaps_in_the_EMPTY_pair_by_value_and_by_length() -> None:
+    """The whole feature, asserted on the tensor that reached the model rather than on a flag.
+
+    ⚠ The swap is a SUBSTITUTION, never a zeroing. A zeroed ``encoder_hidden_states`` is not the
+    unconditional embedding of any text encoder, so a test that only checked "the context changed"
+    would go green on the wrong implementation. The empty half is filled with -1.0 and is a
+    different LENGTH, so both facts are positively identified.
+    """
+    inputs = _strategy(caption_dropout_rate=1.0, seed=42).prepare_training_inputs(_dropout_batch())
+    assert inputs.caption_dropped is True
+    assert float(inputs.video.context.unique().item()) == -1.0
+    assert tuple(inputs.video.context.shape) == (1, EMPTY_TOKENS, 3584)
+    # txt_seq_lens is the EMPTY mask's sum — the realized text length shrinks on a dropped step.
+    assert inputs.txt_seq_lens == (EMPTY_TOKENS,)
+    assert int(inputs.video.context_mask.sum()) == EMPTY_TOKENS
+    assert inputs.video.context_mask.dtype == torch.int64  # DIVERGE #2 survives the swap
+
+
+def test_the_swap_changes_NO_packed_image_row() -> None:
+    """Dropping the caption must not move the row budget — that is why the banner is unaffected."""
+    captioned = _strategy(caption_dropout_rate=0.0).prepare_training_inputs(_dropout_batch())
+    dropped = _strategy(caption_dropout_rate=1.0, seed=42).prepare_training_inputs(_dropout_batch())
+    assert captioned.video.latent.shape == dropped.video.latent.shape
+    assert captioned.target_seq_len == dropped.target_seq_len
+    assert captioned.control_seq_len == dropped.control_seq_len
+    assert captioned.img_shapes == dropped.img_shapes
+
+
+def test_the_draw_is_reproducible_from_sample_step_and_seed() -> None:
+    from signet_trainer.conditioning.qwen_edit import caption_dropout_for
+
+    first = [caption_dropout_for(i, s, dropout=0.3, seed=42) for i in range(20) for s in range(20)]
+    second = [caption_dropout_for(i, s, dropout=0.3, seed=42) for i in range(20) for s in range(20)]
+    assert first == second, "the same (sample, step, seed) must give the same answer, always"
+
+
+def test_a_different_seed_gives_a_different_PATTERN() -> None:
+    """Otherwise the seed is decorative and every run would drop the same samples."""
+    from signet_trainer.conditioning.qwen_edit import caption_dropout_for
+
+    at42 = [caption_dropout_for(i, s, dropout=0.3, seed=42) for i in range(40) for s in range(10)]
+    at43 = [caption_dropout_for(i, s, dropout=0.3, seed=43) for i in range(40) for s in range(10)]
+    assert at42 != at43
+
+
+def test_the_draw_varies_across_STEPS_for_one_sample() -> None:
+    """A per-sample-only draw would freeze each sample into one regime for the whole run."""
+    from signet_trainer.conditioning.qwen_edit import caption_dropout_for
+
+    decisions = {caption_dropout_for(7, step, dropout=0.5, seed=42) for step in range(50)}
+    assert decisions == {True, False}
+
+
+def test_the_draw_is_process_stable_not_PYTHONHASHSEED_dependent() -> None:
+    """blake2b, not the built-in salted hash: a Modal container must decide what the dry run showed.
+
+    Run in a FRESH interpreter with an explicit, different ``PYTHONHASHSEED`` — the defect this
+    catches reproduces perfectly inside one process and only differs across process boundaries.
+    """
+    import json
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from signet_trainer.conditioning.qwen_edit import caption_dropout_for
+
+    here = [caption_dropout_for(i, s, dropout=0.3, seed=42) for i in range(12) for s in range(12)]
+    repo = Path(__file__).resolve().parents[1]
+    probe = (
+        "import json\n"
+        "from signet_trainer.conditioning.qwen_edit import caption_dropout_for as f\n"
+        "print(json.dumps([f(i, s, dropout=0.3, seed=42) "
+        "for i in range(12) for s in range(12)]))\n"
+    )
+    env = {
+        **os.environ,
+        "PYTHONPATH": str(repo / "src"),
+        "PYTHONUTF8": "1",
+        "PYTHONHASHSEED": "12345",
+    }
+    out = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", probe], capture_output=True, text=True, env=env, check=True, cwd=repo
+    )
+    assert json.loads(out.stdout.strip().splitlines()[-1]) == here
+
+
+def test_the_realized_rate_tracks_the_requested_one() -> None:
+    """A draw that is deterministic is not automatically a draw that is UNIFORM."""
+    from signet_trainer.conditioning.qwen_edit import caption_dropout_for
+
+    trials = [
+        caption_dropout_for(i, s, dropout=0.2, seed=42) for i in range(200) for s in range(50)
+    ]
+    realized = sum(trials) / len(trials)
+    assert 0.18 < realized < 0.22, realized
+
+
+def test_rate_zero_and_rate_one_are_answered_without_a_draw() -> None:
+    from signet_trainer.conditioning.qwen_edit import caption_dropout_for
+
+    assert all(not caption_dropout_for(i, s, dropout=0.0, seed=1) for i in range(5) for s in range(5))
+    assert all(caption_dropout_for(i, s, dropout=1.0, seed=1) for i in range(5) for s in range(5))
+    with pytest.raises(ValueError, match="probability"):
+        caption_dropout_for(0, 0, dropout=1.5, seed=1)
+
+
+def test_THE_NOISE_STREAM_IS_UNCHANGED_BY_ENABLING_DROPOUT() -> None:
+    """⛔ ONE LEVER. This is why the draw is stateless instead of coming off the shared generator.
+
+    A stream draw would consume a value on the steps it fires and not on the others, re-phasing every
+    subsequent ``torch.randn``. Turning dropout on would then change BOTH the captions and the noise,
+    and no difference in the result could be credited to either. Asserted on the noised target rows
+    of the steps that did NOT drop, which is where a re-phased stream would show.
+
+    120 steps at the recipe's own 0.05, not a convenient 0.5: this must hold at the rate someone
+    would actually set. The first fire under this ``(idx, step, seed)`` walk is step 76, which is why
+    the horizon is what it is — a 40-step probe went green while dropout never fired at all.
+    """
+    off = _strategy(caption_dropout_rate=0.0)
+    on = _strategy(caption_dropout_rate=0.05, seed=42)
+
+    def stream(strategy) -> list[torch.Tensor]:  # noqa: ANN001
+        generator = torch.Generator(device="cpu")
+        generator.manual_seed(42)
+        rows = []
+        for step in range(1, 121):
+            batch = _dropout_batch(idx=step % 7, step=step)
+            batch.pop("noise")  # let the strategy DRAW it — that is the stream under test
+            out = strategy.prepare_training_inputs(batch, generator=generator)
+            rows.append((out.caption_dropped, out.video.latent[:, :EXPECTED_ROWS_1024, :].clone()))
+        return rows
+
+    off_rows, on_rows = stream(off), stream(on)
+    assert any(dropped for dropped, _ in on_rows), "the probe is vacuous unless dropout fired"
+    assert not any(dropped for dropped, _ in off_rows)
+    for (_, a), (_, b) in zip(off_rows, on_rows, strict=True):
+        assert torch.equal(a, b), "enabling dropout must not move the noise stream"
+
+
+def test_the_empty_payload_is_looked_for_in_THREE_places_in_order() -> None:
+    """batch seam -> the sample's own v2 payload -> the constructor seam. First present wins."""
+    from_batch = {
+        "prompt_embeds": torch.full((1, 5, 3584), 7.0),
+        "prompt_embeds_mask": torch.ones(1, 5, dtype=torch.int64),
+    }
+    from_ctor = {
+        "prompt_embeds": torch.full((1, 9, 3584), 9.0),
+        "prompt_embeds_mask": torch.ones(1, 9, dtype=torch.int64),
+    }
+    strategy = _strategy(caption_dropout_rate=1.0, seed=42, empty_text_conditions=from_ctor)
+
+    # 1. the batch seam wins over both.
+    out = strategy.prepare_training_inputs(
+        _dropout_batch(empty_text_conditions=from_batch)
+    )
+    assert float(out.video.context.unique().item()) == 7.0
+
+    # 2. with no batch seam, the sample's OWN payload wins over the constructor.
+    out = strategy.prepare_training_inputs(_dropout_batch())
+    assert float(out.video.context.unique().item()) == -1.0
+
+    # 3. with neither, the constructor seam is the fallback.
+    batch = _batch()  # a v1-shaped payload: caption pair only
+    batch["idx"], batch["step"] = 0, 1
+    out = strategy.prepare_training_inputs(batch)
+    assert float(out.video.context.unique().item()) == 9.0
+
+
+def test_a_v1_payload_at_rate_one_still_RAISES_and_names_all_three_sources() -> None:
+    """The refusal is kept. It is the last line — assert_qwen_edit_dropout_ready is the first."""
+    batch = _batch()  # caption pair only, no empty half
+    batch["idx"], batch["step"] = 0, 1
+    with pytest.raises(ValueError) as excinfo:
+        _strategy(caption_dropout_rate=1.0, seed=42).prepare_training_inputs(batch)
+    message = str(excinfo.value)
+    assert "empty_text_conditions" in message
+    assert "empty_prompt_embeds" in message
+    assert "preprocess" in message
+
+
+def test_a_dropping_strategy_with_no_seed_is_refused_at_CONSTRUCTION() -> None:
+    """Not at the first draw: an unseeded run must not get as far as a metered container."""
+    with pytest.raises(ValueError, match="requires an explicit seed"):
+        _strategy(caption_dropout_rate=0.05)
+    # ...and rate 0 needs none, because there is nothing to reproduce.
+    assert _strategy(caption_dropout_rate=0.0).seed is None
+
+
+def test_a_dropping_batch_missing_idx_or_step_is_refused_BY_NAME() -> None:
+    """A defaulted 0 would make every sample and every step draw the SAME value — dropout that is
+    either always on or always off for the whole run, at exactly the rate the banner reported."""
+    strategy = _strategy(caption_dropout_rate=0.5, seed=42)
+    for absent in ("idx", "step"):
+        batch = _dropout_batch()
+        del batch[absent]
+        with pytest.raises(ValueError, match=absent):
+            strategy.prepare_training_inputs(batch)
+
+
+def test_the_draw_does_NOT_share_h3s_dropout_domain() -> None:
+    """A shared domain string would correlate a qwen caption decision with an H3 reference decision
+    at the same index — a coupling between two unrelated families, invisible in both."""
+    from signet_trainer.conditioning import h3_ref, qwen_edit
+
+    assert qwen_edit._CAPTION_DROPOUT_DOMAIN != h3_ref._DROPOUT_DOMAIN
+    qwen = [qwen_edit.caption_dropout_for(i, s, dropout=0.3, seed=42) for i in range(30) for s in range(6)]
+    h3 = [h3_ref.reference_dropout_for(i, s, dropout=0.3, seed=42) for i in range(30) for s in range(6)]
+    assert qwen != h3
+
+
+# ======================================================================================
 # Import purity — the free-dry-run property
 # ======================================================================================
 
@@ -458,7 +706,7 @@ def test_the_stem_is_read_from_the_nested_precomputed_payload() -> None:
 
     ``PrecomputedDataset.__getitem__`` stores each source's whole payload dict under that source's
     key (``result[output_key] = data``, data/precomputed.py:288). prep writes ``payload["stem"]``
-    (prep/qwen_edit_encode.py:923), so at training time the stem lives at
+    (prep/qwen_edit_encode.py:933), so at training time the stem lives at
     ``batch["qwen_edit_latents"]["stem"]`` — never at the top level. The first live train dispatch
     died here after the arch gate had already passed and the adapter had already been injected
     (1680 tensors, 387,072,000 params), which is the most expensive place this could have surfaced.

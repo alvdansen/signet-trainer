@@ -12,15 +12,15 @@ What lives here, and what deliberately does not
   micro-batch.
 * **NOT here** — the flow-match noising and the velocity target. Those are §6 of the tensor contract
   and they are already implemented, once, inside ``conditioning/qwen_edit.py``:
-  ``noisy = (1 - sigma) * x0 + sigma * eps`` at ``qwen_edit.py:888`` and ``target = eps - x0`` at
-  ``:891``, matching ``toolkit/samplers/custom_flowmatch_sampler.py:97-99`` and
+  ``noisy = (1 - sigma) * x0 + sigma * eps`` at ``qwen_edit.py:1052`` and ``target = eps - x0`` at
+  ``:1055``, matching ``toolkit/samplers/custom_flowmatch_sampler.py:97-99`` and
   ``extensions_built_in/diffusion_models/qwen_image/qwen_image.py:390-393`` sign for sign. This
   module SUPPLIES the sigma and lets the strategy do the arithmetic — a second transcription of the
   interpolation here would be a second home for the sign, which is the one thing about a
   flow-matching objective that fails silently rather than loudly (an inverted sign trains a
   perfectly stable curve toward the wrong fixed point).
 * **NOT here** — the wire format. ``QwenEditModelInputs.transformer_kwargs()``
-  (``qwen_edit.py:361-384``) assembles the eight-kwarg call, for the ``h3_ref.py:463-469`` reason:
+  (``qwen_edit.py:439-462``) assembles the eight-kwarg call, for the ``h3_ref.py:463-469`` reason:
   if the strategy builds the sequence and something else builds the call, the wire format has two
   homes and drifts in one of them.
 
@@ -79,13 +79,13 @@ ai-toolkit applies it — ``loss = loss * timestep_weight`` at
 ------------------------------------------------------------------
 ai-toolkit multiplies the UNREDUCED per-element loss by a ``[B,1,1,1]`` view (``SDTrainer.py:796-801``)
 — per-sample weighting BEFORE the reduction. signet's ``QwenEditStrategy.compute_loss`` reduces to a
-0-dim scalar internally (``qwen_edit.py:1029-1031``: ``_masked_velocity_loss(...).mean()``), so by the
+0-dim scalar internally (``qwen_edit.py:1193-1195``: ``_masked_velocity_loss(...).mean()``), so by the
 time this step sees the loss the per-sample axis is gone. At the LOCKED ``batch_size = 1``
 (``loop.py:325``, and the house recipe) ``mean([w * l]) == w * mean([l])`` exactly, element for
 element, so scaling the scalar HERE is bit-identical to scaling the ``[B,]`` vector inside the
 strategy — and it leaves ``conditioning/qwen_edit.py`` untouched. That equivalence is an INVARIANT,
 not an assumption: the step refuses ``B > 1`` and names ``_masked_velocity_loss``
-(``qwen_edit.py:627-639``) as the exact line the hook must move to when someone unlocks batching.
+(``qwen_edit.py:746-758``) as the exact line the hook must move to when someone unlocks batching.
 
 ⛔ NO AUTOCAST — a per-family verdict, not an omission
 ------------------------------------------------------
@@ -172,7 +172,7 @@ QWEN_EDIT_MAX_TIMESTEP_INDEX: int = 999
 #: ``custom_flowmatch_sampler.py:91`` (``t_01 = timesteps / 1000``) and ai-toolkit's own call site
 #: (``qwen_image_edit_plus.py:336``, ``timestep / 1000``). signet carries the ALREADY-normalized
 #: quantity end to end — ``QwenEditModelInputs.transformer_kwargs()`` passes ``self.video.sigma``
-#: straight through as ``timestep`` (``qwen_edit.py:369-373``) — so this division happens exactly
+#: straight through as ``timestep`` (``qwen_edit.py:447-451``) — so this division happens exactly
 #: once, here, and nowhere else.
 QWEN_EDIT_TIMESTEP_SCALE: float = 1000.0
 
@@ -341,7 +341,7 @@ def qwen_edit_to_device(value: Any, device: Any, dtype: Any) -> Any:
     """Recursively move a precomputed qwen_edit sample onto ``device``, casting FLOATS to ``dtype``.
 
     Walks dicts AND lists because the ``qwen_edit_control_latents`` payload carries a ``"controls"``
-    LIST of per-slot dicts (``qwen_edit.py:1050-1054``) whose entries mix strings, ints and
+    LIST of per-slot dicts (``qwen_edit.py:1214-1218``) whose entries mix strings, ints and
     differently-shaped tensors — the same shape as H3's reference payload, and the same reason
     ``modal/fns.py::_h3_to_device`` recurses.
 
@@ -351,10 +351,10 @@ def qwen_edit_to_device(value: Any, device: Any, dtype: Any) -> Any:
 
     Deliberately a LOCAL implementation rather than an import of H3's: coupling family #3 to family
     #2's private helper would make an H3 refactor a silent Qwen behaviour change
-    (``qwen_edit.py:387-390`` states the rule for the strategy's helpers; it holds here too).
+    (``qwen_edit.py:465-468`` states the rule for the strategy's helpers; it holds here too).
 
     ⚠ This is not the only move: ``QwenEditStrategy`` also casts each payload to its OWN
-    ``device``/``dtype`` (``qwen_edit.py:798, 835-836, 869, 876``). The double move is idempotent
+    ``device``/``dtype`` (``qwen_edit.py:934, 993-994, 1033, 1040``). The double move is idempotent
     and intentional — doing it HERE first means the 2x2 pack (``_rows_and_grid`` ->
     ``pack_fn``) runs on the compute device instead of packing on CPU and moving 4096x64 afterwards.
     """
@@ -404,7 +404,7 @@ def _device_conflict(strategy_device: Any, loop_device: Any) -> str | None:
     WR-03): ``"cuda"`` and ``torch.device("cuda:0")`` are the SAME device and must not be reported
     as a split, while ``cpu`` vs ``cuda`` must. A split is not cosmetic here — ``QwenEditStrategy``
     draws the noise with ``torch.randn(..., device=self.device, generator=generator)``
-    (``qwen_edit.py:878-880``) and this module builds the generator on the LOOP's device, so a
+    (``qwen_edit.py:1042-1044``) and this module builds the generator on the LOOP's device, so a
     mismatch is a ``RuntimeError`` from the generator, thrown from inside the strategy, naming
     neither party.
     """
@@ -452,11 +452,11 @@ def build_qwen_edit_step_fn(  # noqa: PLR0913 — every argument is a recipe fac
       2. draw ONE timestep index and read its sigma AND its bell-curve weight off that same index
          (:func:`qwen_edit_timestep_draw`);
       3. inject the sigma into the batch, so the strategy's ``_resolve_sigma``
-         (``qwen_edit.py:733-762``) reads it rather than falling through to ``sigma_fn``. That is
+         (``qwen_edit.py:869-898``) reads it rather than falling through to ``sigma_fn``. That is
          deliberate: the drawn index must be the SAME index the weight came from, and a
          strategy-injected ``sigma_fn`` would draw independently of this step's bookkeeping;
       4. ``strategy.prepare_training_inputs(batch, generator=...)`` — which does the §6 flow-match
-         noising and velocity target (``qwen_edit.py:888, 891``) and packs
+         noising and velocity target (``qwen_edit.py:1052, 1055``) and packs
          ``[target | ctrl_0 | ... ]``;
       5. ``model(**inputs.transformer_kwargs())`` — BARE, no autocast (see the module docstring);
       6. ``strategy.compute_loss(...)`` — the masked velocity loss over the target PREFIX;
@@ -468,9 +468,11 @@ def build_qwen_edit_step_fn(  # noqa: PLR0913 — every argument is a recipe fac
             ``blank_latent_fn`` / ``device`` / ``dtype``. Injected rather than built here for the
             ``ic_lora.py`` / ``h3_ref.py`` reason: this module must stay importable and testable
             without the model, the VAE or a config.
-        seed: the run seed (``training.seed``). Seeds the ``torch.Generator`` that drives the noise
-            draw and the caption-dropout draw inside the strategy. It is a SEPARATE stream from the
-            loop's numpy ``rng`` (which drives the timestep index) — see the generator note below.
+        seed: the run seed (``training.seed``). Seeds the ``torch.Generator`` that drives the NOISE
+            draw inside the strategy. It is a SEPARATE stream from the loop's numpy ``rng`` (which
+            drives the timestep index) — see the generator note below. The caption-dropout draw is
+            seeded independently and statelessly off ``QwenEditStrategy(seed=...)``, so it consumes
+            nothing from this stream: the noise is byte-identical at dropout 0.0 and 0.05.
         timestep_weighting: ``True`` == the locked recipe (``timestep_type: weighted``, which the
             upstream bug resolves to the bsmntw bell curve). ``False`` is an explicit ablation.
         num_timesteps / min_timestep_index / max_timestep_index: the draw's grid and bounds.
@@ -479,20 +481,25 @@ def build_qwen_edit_step_fn(  # noqa: PLR0913 — every argument is a recipe fac
             ``None`` (the default) records nothing.
 
     ⚠ THE GENERATOR. ``loop.py:298`` hands a ``numpy.random.Generator``; ``QwenEditStrategy``'s
-    ``generator`` argument is a ``torch.Generator`` (``qwen_edit.py:844-845``, fed to
-    ``torch.randn(..., generator=...)`` at ``:878-880`` and ``torch.rand`` at ``:820``). The two are
-    not interchangeable and nothing upstream bridges them, so this closure constructs its own,
-    seeded from ``seed``. It is built LAZILY on the first step because a ``torch.Generator`` is bound
-    to a device at construction and the device only arrives as a per-step kwarg — a CPU generator
-    handed to ``torch.randn(..., device="cuda")`` raises, from inside the strategy, at step 1 of a
-    metered run.
+    ``generator`` argument is a ``torch.Generator`` (fed to ``torch.randn(..., generator=...)`` for
+    the target noise). The two are not interchangeable and nothing upstream bridges them, so this
+    closure constructs its own, seeded from ``seed``. It is built LAZILY on the first step because a
+    ``torch.Generator`` is bound to a device at construction and the device only arrives as a
+    per-step kwarg — a CPU generator handed to ``torch.randn(..., device="cuda")`` raises, from
+    inside the strategy, at step 1 of a metered run.
+
+    ⚠ The caption-dropout draw is NOT on that generator and must not be moved onto it: it is
+    stateless over ``(idx, step, seed)`` (``conditioning/qwen_edit.caption_dropout_for``) so that
+    turning dropout on changes exactly ONE thing. A stream draw would consume a value on some steps
+    and not others, re-phasing every subsequent noise draw — the run at rate 0.05 would then differ
+    from the run at rate 0.0 in both the captions AND the noise, and neither could be credited.
     """
     if seed is None:
         raise ValueError(
-            "build_qwen_edit_step_fn requires an explicit seed: the strategy's noise and "
-            "caption-dropout draws run off a torch.Generator this closure owns, and an unseeded "
-            "generator makes a resumed run diverge from the run it resumed — silently, since the "
-            "loss curve is identically shaped either way."
+            "build_qwen_edit_step_fn requires an explicit seed: the strategy's noise draw runs off "
+            "a torch.Generator this closure owns, and an unseeded generator makes a resumed run "
+            "diverge from the run it resumed — silently, since the loss curve is identically "
+            "shaped either way."
         )
     if not 0.0 <= float(getattr(strategy, "caption_dropout_rate", 0.0)) <= 1.0:
         raise ValueError(
@@ -501,7 +508,16 @@ def build_qwen_edit_step_fn(  # noqa: PLR0913 — every argument is a recipe fac
 
     # Per-closure state. A dict rather than ``nonlocal`` to mirror ``modal/fns.py:4109``'s
     # ``step_counter = {"n": 0}`` — the established shape for "the closure keeps a counter".
-    state: dict[str, Any] = {"steps": 0, "generator": None, "device": None}
+    # ``caption_dropped`` is the OBSERVABILITY half of caption dropout: ``QwenEditModelInputs``
+    # already carries a per-step ``caption_dropped`` flag and nothing read it, which is the
+    # "the lever fires and no artifact records it" defect. Exposed on the returned closure as
+    # ``.state`` — a DIAGNOSTIC surface, the ``record`` precedent; the loop never reads it.
+    state: dict[str, Any] = {
+        "steps": 0,
+        "caption_dropped": 0,
+        "generator": None,
+        "device": None,
+    }
 
     def _generator(device: Any) -> torch.Generator:
         """The seeded torch.Generator, built once on the loop's device. See the docstring note."""
@@ -537,7 +553,7 @@ def build_qwen_edit_step_fn(  # noqa: PLR0913 — every argument is a recipe fac
         if conflict is not None:
             raise RuntimeError(
                 f"qwen_edit strategy/loop device split — {conflict}. The strategy draws the target "
-                f"noise on ITS device (qwen_edit.py:878-880) while this step builds the generator "
+                f"noise on ITS device (qwen_edit.py:1042-1044) while this step builds the generator "
                 f"and moves the batch onto the LOOP's, so the split surfaces as a generator error "
                 f"thrown from inside the strategy that names neither party. Construct "
                 f"QwenEditStrategy(device=...) from the same device train_loop resolves "
@@ -561,16 +577,33 @@ def build_qwen_edit_step_fn(  # noqa: PLR0913 — every argument is a recipe fac
             max_index=max_timestep_index,
             timestep_weighting=timestep_weighting,
         )
-        # ``sigma`` is the ONLY key this step injects. ``modal/fns.py:4123-4124`` also stamps
-        # ``segment_index`` / ``step`` because H3's strategy CONSUMES them for its reference-dropout
-        # draw; QwenEditStrategy consumes neither, and a batch key no strategy reads is the
+        # ``sigma`` and ``step`` are the keys this step injects. H3's inline closure stamps
+        # ``segment_index`` / ``step`` because its strategy CONSUMES them for the reference-dropout
+        # draw; QwenEditStrategy now consumes ``step`` for the same reason — its caption-dropout
+        # draw is stateless over ``(idx, step, seed)`` (qwen_edit.caption_dropout_for). ``idx`` is
+        # already on the batch: ``data/precomputed.PrecomputedDataset`` stamps it at ``:333``.
+        # Nothing else is stamped, because a batch key no strategy reads is the
         # silently-ignored-knob class this house refuses on config fields — it reads as wired-up.
         batch["sigma"] = draw.sigma
+        batch["step"] = state["steps"]
         if record is not None:
             record.append(draw)
 
         # ── (4) noise the target, pack [target | controls], build the loss mask ──────────────────
         inputs = strategy.prepare_training_inputs(batch, generator=_generator(device))
+
+        # THE DROPOUT COUNTER. Printed on the steps it fires and only then — so a rate-0 run emits
+        # nothing and is byte-identical, and a rate-0.05 run's log carries the REALIZED fraction next
+        # to the target instead of a config field nobody can check against behaviour. The realized
+        # number is what matters: the whole reason this feature exists is that ai-toolkit's config
+        # said 0.05 while its code trained at 0, for three chains, with nothing in any log to say so.
+        if inputs.caption_dropped:
+            state["caption_dropped"] += 1
+            print(
+                f"[qwen_edit_step] caption dropped — {state['caption_dropped']}/{state['steps']} "
+                f"step(s) so far (target rate {strategy.caption_dropout_rate:g}); this step trains "
+                f"against the EMPTY caption encoded with the sample's own picture blocks."
+            )
 
         realized_batch = int(inputs.video.sigma.numel())
         if realized_batch != 1:
@@ -580,8 +613,8 @@ def build_qwen_edit_step_fn(  # noqa: PLR0913 — every argument is a recipe fac
                 f"ai-toolkit's per-sample weighting ONLY at batch 1 "
                 f"(mean([w*l]) == w*mean([l])), which train/loop.py:325 locks. To batch this "
                 f"family, move the multiply into QwenEditStrategy.compute_loss and apply it to the "
-                f"[B,] vector _masked_velocity_loss returns (qwen_edit.py:627-639) BEFORE its "
-                f".mean() at :1029-1031, and draw one timestep index per batch item the way "
+                f"[B,] vector _masked_velocity_loss returns (qwen_edit.py:746-758) BEFORE its "
+                f".mean() at :1193-1195, and draw one timestep index per batch item the way "
                 f"BaseSDTrainProcess.py:1282-1287 does."
             )
         rows = inputs.video.latent
@@ -595,7 +628,7 @@ def build_qwen_edit_step_fn(  # noqa: PLR0913 — every argument is a recipe fac
             )
 
         # ── (5) the forward. BARE — no autocast (QWEN_EDIT_AUTOCAST, and the module docstring). ──
-        # ``transformer_kwargs()`` already carries ``return_dict=False`` (qwen_edit.py:383), which
+        # ``transformer_kwargs()`` already carries ``return_dict=False`` (qwen_edit.py:461), which
         # is why this call has no extra kwarg: the wire format has ONE home.
         output = model_(**inputs.transformer_kwargs())
 
@@ -609,4 +642,8 @@ def build_qwen_edit_step_fn(  # noqa: PLR0913 — every argument is a recipe fac
         # an unweighted one.
         return loss * draw.loss_weight
 
+    # The closure's own counters, as a DIAGNOSTIC attribute (the ``record`` precedent): the campaign
+    # banner and the tests can read ``step_fn.state["caption_dropped"]`` without this module growing
+    # a second return value the loop would have to thread and could silently drop.
+    _qwen_edit_step.state = state  # type: ignore[attr-defined]
     return _qwen_edit_step

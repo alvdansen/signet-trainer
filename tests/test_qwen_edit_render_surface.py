@@ -141,7 +141,7 @@ def test_seed_and_control_set_are_identity_axes() -> None:
 
 
 def test_control_slot_order_is_not_collapsed() -> None:
-    # Slot index IS the caption's ctrl_img_N addressing (conditioning/qwen_edit.py:175-177), so a
+    # Slot index IS the caption's ctrl_img_N addressing (conditioning/qwen_edit.py:177-179), so a
     # reordered control set is a genuinely different request — same law as H3's D-10-REFORDER.
     fwd = expected_qwen_edit_render_key(checkpoint="c", seed=42, control_ids=["A", "B"])
     rev = expected_qwen_edit_render_key(checkpoint="c", seed=42, control_ids=["B", "A"])

@@ -383,6 +383,12 @@ _QWEN_EDIT_STAGE_MODULES: dict[str, tuple[str, ...]] = {
         # pack a second time. Named here so the gap is a pre-dispatch abort, not a strategy raise
         # after the transformer is resident.
         "signet_trainer.conditioning.qwen_edit_packing",
+        # The text-payload VERSION and ``assert_qwen_edit_dropout_ready``. The train stage reads the
+        # first on every run (the dataset banner) and calls the second whenever
+        # ``caption_dropout_rate > 0`` — it is the only thing on the train path that opens a text
+        # payload, and therefore the only thing that can catch a pre-dropout (version 1) cache
+        # before the ~40.9 GiB load rather than at whichever step the first draw happens to fire.
+        "signet_trainer.prep.qwen_edit_encode",
     ),
     "sample": (
         "signet_trainer.inference.qwen_edit_layout",

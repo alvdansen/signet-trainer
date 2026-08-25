@@ -6692,6 +6692,7 @@ def qwen_edit_preprocess(
     )
     from signet_trainer.prep.qwen_edit_encode import (  # noqa: PLC0415
         QWEN_EDIT_CONDITIONS_DIR,
+        QWEN_EDIT_TEXT_PAYLOAD_VERSION,
         assert_qwen_edit_cache_complete,
         encode_qwen_edit_control_latents,
         encode_qwen_edit_target_latents,
@@ -6863,7 +6864,9 @@ def qwen_edit_preprocess(
         text_written += 1
     print(
         f"[qwen_edit_preprocess] PHASE A done — wrote {text_written} of {len(plans)} "
-        f"{QWEN_EDIT_CONDITIONS_DIR}/ payload(s) "
+        f"{QWEN_EDIT_CONDITIONS_DIR}/ payload(s) at text payload version "
+        f"{QWEN_EDIT_TEXT_PAYLOAD_VERSION}, TWO Qwen2.5-VL embeddings each (the caption, and the "
+        f"EMPTY caption with the same picture blocks — what caption dropout substitutes) "
         f"({len(plans) - text_written} already current at their cache key)."
     )
 
@@ -7061,11 +7064,15 @@ def qwen_edit_train(config_yaml: str) -> None:
     # payload when ``pack_fn`` is None rather than transcribing the 2x2 pack a second time. Naming
     # the module here turns that into a one-line abort at second zero instead of a strategy raise
     # after the transformer is resident.
+    # ``prep.qwen_edit_encode`` joined the list when this stage started reading the text payload's
+    # VERSION: it is named here rather than left to the in-function import below for the same reason
+    # ``qwen_edit_packing`` is — one line at second zero beats a ModuleNotFoundError after the load.
     _qwen_edit_require_backend(
         "signet_trainer.models.qwen_edit_loader",
         "signet_trainer.train.qwen_edit_step",
         "signet_trainer.train.family_hooks",
         "signet_trainer.conditioning.qwen_edit_packing",
+        "signet_trainer.prep.qwen_edit_encode",
     )
 
     # ── (1) COLD-PATH IMPORT PROBE — before ANY model load (T-03-63) ──────────────────────────────
@@ -7124,10 +7131,31 @@ def qwen_edit_train(config_yaml: str) -> None:
         data_sources=data_sources,
         strict=config.data.strict_precomputed_pairing,
     )
+    # The payload version is printed on EVERY run, not only a dropping one: it is the only place a
+    # log says which generation of text cache this run trained from, and the version is what carries
+    # the empty-caption pair. A rate-0 run on a v1 root is legal and trains unchanged.
+    from signet_trainer.prep.qwen_edit_encode import (  # noqa: PLC0415
+        QWEN_EDIT_TEXT_PAYLOAD_VERSION,
+        assert_qwen_edit_dropout_ready,
+    )
+
     print(
         f"[qwen_edit_train] dataset: {len(dataset)} sample(s) from "
-        f"{config.data.preprocessed_data_root} over {sorted(data_sources)}."
+        f"{config.data.preprocessed_data_root} over {sorted(data_sources)} "
+        f"(this build writes text payload version {QWEN_EDIT_TEXT_PAYLOAD_VERSION})."
     )
+
+    # ⛔ THE DROPOUT READER GUARD, and it runs BEFORE the arch gate on purpose. Nothing else on this
+    # path opens a text payload — ``_text_payload`` reads by KEY, not by version — so a v1 cache
+    # under a non-zero rate would load, pass the gate, pay the ~40.9 GiB transformer load, and raise
+    # from inside the strategy at whichever step the first draw fires. Gated on rate > 0 so a rate-0
+    # run on a v1 root stays byte-identical and is never forced to re-encode.
+    if config.qwen_edit.caption_dropout_rate > 0.0:
+        checked = assert_qwen_edit_dropout_ready(config.data.preprocessed_data_root)
+        print(
+            f"[qwen_edit_train] caption dropout is ON — {checked} text payload(s) carry the "
+            f"empty-caption pair."
+        )
 
     # ── (3) the SHARED arch gate — abort BEFORE any training spend ────────────────────────────────
     # release defaults to False and no model= is passed, so the gate LOADS the transformer and hands
@@ -7190,10 +7218,15 @@ def qwen_edit_train(config_yaml: str) -> None:
     #   * the sigma is INJECTED into the batch by build_qwen_edit_step_fn from the same index its
     #     bell-curve weight came from. A sigma_fn would draw independently of that bookkeeping and
     #     silently decouple the loss weight from the timestep it weights.
+    #   * ``seed`` is threaded because the caption-dropout draw is STATELESS over
+    #     ``(idx, step, seed)`` rather than drawn from the step's torch.Generator — see
+    #     ``conditioning/qwen_edit.caption_dropout_for``. The strategy refuses ``seed=None`` once the
+    #     rate is non-zero; at rate 0 it is inert.
     strategy = QwenEditStrategy(
         control_slots=config.qwen_edit.control_slots,
         blank_slot_fill=config.qwen_edit.blank_slot_fill,
         caption_dropout_rate=config.qwen_edit.caption_dropout_rate,
+        seed=config.training.seed,
         pack_fn=qwen_edit_image_rows,
         max_packed_rows=config.qwen_edit.max_packed_rows,
         device=device,
@@ -7212,6 +7245,13 @@ def qwen_edit_train(config_yaml: str) -> None:
     print(
         f"[qwen_edit_train] timestep_weighting={config.qwen_edit.timestep_weighting} "
         f"({'the locked bsmntw bell curve — every proven house chain' if config.qwen_edit.timestep_weighting else 'UNWEIGHTED ABLATION — this run departs from the recipe'})."
+    )
+    # Stated next to timestep_weighting because it is the same KIND of fact: a recipe knob whose
+    # written value and realized behaviour parted company upstream. The realized fraction is printed
+    # per drop by the step closure; this is the target it will be read against.
+    print(
+        f"[qwen_edit_train] caption_dropout_rate={config.qwen_edit.caption_dropout_rate:g} "
+        f"({'the caption is swapped for the EMPTY caption on that fraction of steps, drawn per (sample, step) from training.seed' if config.qwen_edit.caption_dropout_rate > 0 else 'OFF — every step trains against its own caption; this reproduces all three proven house chains, which trained at an effective 0'})."
     )
 
     ckpt_manager = CheckpointManager(

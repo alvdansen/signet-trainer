@@ -1202,13 +1202,20 @@ class QwenEditConfig(_Base):
         default=0.0,
         ge=0.0,
         le=1.0,
-        description="P(replace this sample's caption with the empty string for one step) — "
-        "unconditional-branch regularization. ZERO FOOTPRINT in signet today (no consumer exists "
-        "yet), declared here rather than on ``data``/``training`` because a shared block is exactly "
-        "what gets SILENTLY IGNORED under a family that has no consumer, and LTX has none. If LTX "
-        "ever gains one, this field PROMOTES to ``data`` in the same commit as its LTX consumer — "
-        "never before. See the cache_text_embeddings cross-check: a non-zero rate under caching is "
-        "refused rather than silently trained at 0.",
+        description="P(this sample trains against the EMPTY caption for one step) — "
+        "unconditional-branch regularization, and LIVE on this family. The empty caption is the "
+        "sample's OWN, encoded in pre-encode with the same picture blocks and the same condition "
+        "images (prep/qwen_edit_encode, text payload version 2) and carried in the same payload as "
+        "the caption; dropout SWAPS the two, and never zeroes the embeddings. The draw is stateless "
+        "over (sample_index, step, training.seed) — conditioning/qwen_edit.caption_dropout_for — so "
+        "it consumes nothing from the noise stream and enabling it moves exactly one lever. "
+        "Declared here rather than on ``data``/``training`` because a shared block is exactly what "
+        "gets SILENTLY IGNORED under a family that has no consumer, and LTX has none. If LTX ever "
+        "gains one, this field PROMOTES to ``data`` in the same commit as its LTX consumer — never "
+        "before. ⚠ A non-zero rate requires a version-2 precomputed root: modal/fns.py::"
+        "qwen_edit_train calls assert_qwen_edit_dropout_ready before the arch gate, because "
+        "nothing else on the train path reads the payload version and a v1 root would otherwise "
+        "raise mid-run on a metered A100.",
     )
     cache_text_embeddings: bool = Field(
         default=True,
@@ -1217,12 +1224,16 @@ class QwenEditConfig(_Base):
         "only the cached batch.control_tensor (SDTrainer.py:1509-1510), so signet mirrors the "
         "requirement rather than inventing a live multi-slot encode it has never run. "
         "⚠ NARROWER THAN ITS NAME, and flagged rather than quietly left: its ONLY runtime consumer "
-        "is the re-encode SKIP in qwen_edit_preprocess (modal/fns.py:5560). Setting it false does "
+        "is the re-encode SKIP in qwen_edit_preprocess (modal/fns.py:6854). Setting it false does "
         "NOT switch training to live text encoding — training always reads the precomputed "
-        "conditions — so it cannot be used to enable caption dropout. It is a preprocess knob "
-        "wearing a training-shaped name; either give it a training-side consumer or retire it "
-        "(deliberately not retired here: shipped configs set it, and removing a field under "
-        "extra='forbid' breaks them at load).",
+        "conditions. It is a preprocess knob wearing a training-shaped name; either give it a "
+        "training-side consumer or retire it (deliberately not retired here: shipped configs set "
+        "it, and removing a field under extra='forbid' breaks them at load). ⚠ It has NOTHING to do "
+        "with caption_dropout_rate, in either direction: the empty-caption pair is written into "
+        "every text payload unconditionally, so dropout works at any setting of this flag, and "
+        "flipping this flag neither enables nor disables it. ai-toolkit's coupling of the two was a "
+        "guard on its LIVE-encode path (`and not cache_text_embeddings`), removed upstream in "
+        "ab5fef89; signet never had that path.",
     )
     control_cache_key_mode: Literal["path", "content"] = Field(
         default="content",
@@ -3290,49 +3301,21 @@ class SignetConfig(_Base):
                     f"config that merely OMITS the validation block rather than one that gets it "
                     f"wrong. Set validation.frame_count: 1."
                 )
-            # A cached text embedding is computed ONCE per (caption, control) key, so a per-step
-            # caption dropout can never reach it. ai-toolkit resolves the collision by HARD-DISABLING
-            # caption dropout under caching (dataloader_mixins.py:402,417) — i.e. it silently trains
-            # at rate 0. Refuse at config load instead; a knob that reads as set and behaves as unset
-            # is the exact class the lean field-split exists to kill.
-            # ⛔ REFUSED OUTRIGHT, not conditionally on caching. The earlier form of this check
-            # fired only under `cache_text_embeddings: true` and offered `false` as the remedy —
-            # and that remedy DOES NOT WORK. `cache_text_embeddings` has exactly one runtime
-            # consumer in this tree (the re-encode SKIP at modal/fns.py:5560, inside
-            # qwen_edit_preprocess); it does not switch training to live text encoding. Nothing
-            # anywhere supplies `empty_text_conditions`, which is what
-            # conditioning/qwen_edit.py:824 needs the moment a dropout draw fires.
+            # ⚠ ``caption_dropout_rate`` used to be REFUSED here outright, and the refusal was
+            # correct for as long as it stood: nothing in the tree produced an empty-caption payload,
+            # so the first draw raised from inside the training step — after the ~40.9 GiB load, on
+            # a metered A100, ten more times under the stage's retry policy. That is no longer the
+            # state. ``prep/qwen_edit_encode`` now writes the empty pair into every text payload
+            # (version 2), the strategy reads it, and the train stage proves the cache carries it
+            # BEFORE the arch gate (``assert_qwen_edit_dropout_ready``). What remains here is the
+            # range check the Field already carries; there is nothing left at config-load time that
+            # can be known about this field which is not already known from its value.
             #
-            # So an operator who hit the old refusal and followed its instruction got a config that
-            # LOADS, dry-runs green, passes the cost gate, boots an A100, pays the ~40.9 GiB
-            # transformer load + qfloat8 + LoRA inject, trains to roughly step 20 of 5000, and then
-            # raises — eleven times over, because the train stage carries
-            # retries=modal.Retries(max_retries=10) with single_use_containers=True. Eleven full
-            # container starts, zero usable steps, and the config was following our own advice.
+            # It is also NOT cross-checked against ``cache_text_embeddings``, and that pairing was
+            # the original mistake: ai-toolkit's `and not cache_text_embeddings` guarded its LIVE
+            # encode path only, signet has no live encode path, and the empty pair is written
+            # unconditionally. The two fields are independent in both directions.
             #
-            # A remedy that costs eleven A100 starts is worse than no remedy. Until an
-            # empty-caption encode exists, the honest answer is that this family cannot do caption
-            # dropout at all.
-            if self.qwen_edit.caption_dropout_rate > 0.0:
-                raise ValueError(
-                    "qwen_edit.caption_dropout_rate > 0 is not supported on this family. Caption "
-                    "dropout needs an EMPTY-CAPTION text payload to substitute in, and nothing in "
-                    "this tree produces one — QwenEditStrategy.empty_text_conditions defaults to "
-                    "None and no caller sets it, so the first dropout draw raises inside the "
-                    "training step (conditioning/qwen_edit.py:824). This is refused at config load "
-                    "because the failure would otherwise land AFTER the ~40.9 GiB load on a metered "
-                    "A100, and repeat ten more times under the stage's retry policy.\n"
-                    "        Set caption_dropout_rate: 0.0. Note this REPRODUCES the production "
-                    "chain rather than departing from it: every proven house run trained at an "
-                    "effective 0 anyway, because ai-toolkit hard-disables caption dropout whenever "
-                    "cache_text_embeddings is on (dataloader_mixins.py:402,417) and all three "
-                    "production Qwen chains ran with caching enabled.\n"
-                    "        WHAT WOULD LAND IT: have qwen_edit_preprocess encode the empty caption "
-                    "once into qwen_edit_conditions/ under a reserved key, and thread it as "
-                    "QwenEditStrategy(empty_text_conditions=...) at modal/fns.py:5894. Do NOT reach "
-                    "for cache_text_embeddings: false — that flag gates a preprocess-side re-encode "
-                    "SKIP and has no training-side effect whatsoever."
-                )
             # Price the packed sequence ALWAYS; refuse only against a ceiling someone MEASURED.
             # The layout call is not optional even with the ceiling disabled: it is what validates
             # control_slots against the ai-toolkit 1..3 cap and prompt_tokens_estimate positivity,

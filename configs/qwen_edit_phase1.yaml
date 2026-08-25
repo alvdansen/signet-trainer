@@ -91,21 +91,36 @@ qwen_edit:
   # 0.0, and this REPRODUCES production rather than departing from it.
   #
   # The production config (train_edit_5e5.yaml) sets caption_dropout_rate 0.05 AND
-  # cache_text_embeddings true. ai-toolkit's dropout is guarded at
-  # toolkit/dataloader_mixins.py:402:
+  # cache_text_embeddings true. At the ai-toolkit snapshot those chains trained under, dropout was
+  # guarded off whenever text embeddings were cached — toolkit/dataloader_mixins.py:403 on upstream
+  # master (:387 in the vendored snapshot):
   #
   #     if self.dataset_config.caption_dropout_rate > 0 and not short_caption \
   #        and not self.dataset_config.cache_text_embeddings:
   #
   # `not cache_text_embeddings` is required, so with caching ON the branch never runs and the
-  # EFFECTIVE dropout is zero. token_dropout_rate is guarded identically at :417. Every proven
-  # chain therefore trained at dropout 0 despite the recipe naming 0.05.
+  # EFFECTIVE dropout is zero. token_dropout_rate carries the identical guard at :398 in that
+  # same snapshot (the :417 this comment used to cite was wrong in both numberings).
+  # jobs/process/BaseSDTrainProcess.py:149-151 force-writes cache_text_embeddings=True onto every
+  # dataset when the train-level flag is set, so the pair is not even avoidable from the dataset
+  # block. That gate is VERIFIED (all three sites re-read). That all three house chains therefore
+  # trained at an effective 0 is INFERRED from it — their own configs and build dates were not
+  # re-read — but it follows for any of them that had caching on, which the recipe does.
   #
-  # Setting 0.05 here would make our run differ from the runs that produced the evidence, in the
-  # direction of "more faithful to the written recipe" — which is exactly the trap the
-  # timestep_type finding already documented. Same call, same reason: reproduce measured
-  # behaviour, not nominal config. signet refuses the contradictory pair at config load rather
-  # than silently training at 0, which is how this surfaced.
+  # Upstream fixed it in ab5fef89 (2026-08-11): the cached path now draws the dropout itself and
+  # swaps in a pre-encoded blank, encoded with the sample's own control images
+  # (dataloader_mixins.py:2247-2274; the blank's key hashes control_path at :2100-2112). One
+  # divergence worth naming: ai-toolkit's "blank" is the dataset's TRIGGER WORD when one is set
+  # (:2157-2162); signet's is the empty string, because signet has no trigger-word concept.
+  #
+  # signet's own dropout is LIVE (payload version 2 carries the empty-caption pair per sample, and
+  # the draw is stateless over (sample, step, training.seed)), so 0.05 is now a config edit rather
+  # than an unsupported setting. It stays 0.0 here anyway: setting it would make our run differ from
+  # the runs that produced the evidence, in the direction of "more faithful to the written recipe" —
+  # exactly the trap the timestep_type finding already documented. Same call, same reason: reproduce
+  # measured behaviour, not nominal config. Raising it is a ONE-LEVER change when someone wants it —
+  # the noise stream is unchanged by design — and needs a v2 precomputed root, which the train stage
+  # checks before the arch gate.
   caption_dropout_rate: 0.0
   cache_text_embeddings: true
   # content, not path: the control images ride the Qwen2.5-VL text embeddings on this arch, so a
