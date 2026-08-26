@@ -253,13 +253,22 @@ tooling and private run history that are **not** part of this release.
 ## Local training (BETA — **UNTESTED**, issues wanted)
 
 For users with a workstation GPU rather than Modal credits, there is a local runner that drives
-the **same** training loop, architecture gate, and block-swap offloader as the Modal path — with
-local paths and no Volume/commit machinery:
+the **same** training loop, architecture gate and stage bodies as the Modal path — with local
+paths and no Volume/commit machinery. `model.family` in the config picks the runner:
 
 ```bash
+# free preview, any family: refusals + shape gate + plan print. No CUDA is probed.
 python -m signet_trainer.local --config configs/ltx23_lora.example.yaml \
-    --weights-root /path/to/weights --dry-run-only    # free: refusals + shape gate + plan only
+    --weights-root /path/to/weights --dry-run-only
+
+# ltx — training
 python -m signet_trainer.local --config <your.yaml> --weights-root <dir> --approve
+
+# qwen_edit — pre-encode, then train, from the same config
+python -m signet_trainer.local --config configs/local/qwen_edit_shepherd_r1.local.yaml \
+    --weights-root <dir> --mode preprocess --gate-on-cpu --approve
+python -m signet_trainer.local --config configs/local/qwen_edit_shepherd_r1.local.yaml \
+    --weights-root <dir> --mode train --gate-on-cpu --approve
 ```
 
 **⚠ Read before relying on it:**
@@ -268,17 +277,50 @@ python -m signet_trainer.local --config <your.yaml> --weights-root <dir> --appro
   on CPU; the full path is exactly what this label disclaims. **You are the test — please file
   everything you hit**, good or bad: local support is being tackled next and tickets filed now
   directly shape it. Roadmap: [#25](https://github.com/alvdansen/signet-trainer/issues/25).
-- Scope today: **LTX family**, conditioning modes `none` / `single_frame` / `multi_frame`.
-  Everything else (h3/qwen families, `ic_lora`/`inpaint`/`audio_to_video`, frozen-adapter
-  stacking, in-loop sampling) is **refused loudly at startup** with a pointer — never half-run.
-- It consumes a **pre-encoded** dataset (the `PrecomputedDataset` layout). Local pre-encoding is
-  a roadmap item; today, encode via the gated Modal preprocess and `modal volume get` the result.
-- VRAM reality: the 22B peaked at **62.8 GiB at `blocks_to_swap: 16` on an A100-80GB**. Smaller
-  cards need deeper swapping and are **unmeasured**; a 24 GB card does not fit the 22B at all.
-  The offloader's long-run adapter *quality* is itself an open item (OFFL-02) — one more reason
-  this is a beta.
+- Scope today, per family. Anything without a local path is **refused loudly at startup** with
+  a pointer, never half-run:
+  - **`ltx`** — training only, conditioning modes `none` / `single_frame` / `multi_frame`,
+    `ltx_generation` 2.3. It consumes a **pre-encoded** dataset (the `PrecomputedDataset`
+    layout); local pre-encoding for this family is still a roadmap item, so encode via the
+    gated Modal preprocess and `modal volume get` the result.
+  - **`qwen_edit`** — `--mode preprocess` **and** `--mode train`, so the whole chain runs on
+    one card with no Volume round-trip. Both call the same stage bodies the Modal stages call,
+    with the mounts as plain directories and the commits as no-ops. `--mode sample` is refused:
+    the render needs two `QwenEditConfig` fields that do not exist yet — a declared gap on
+    Modal too.
+  - **`h3`**, **`wan`** — no local path.
+  - `ic_lora` / `inpaint` / `audio_to_video`, frozen-adapter stacking and in-loop sampling are
+    refused on every family.
+- VRAM reality, and it differs by family:
+  - `ltx`: the 22B peaked at **62.8 GiB at `blocks_to_swap: 16` on an A100-80GB**. Smaller
+    cards need deeper swapping and are **unmeasured**; a 24 GB card does not fit the 22B at
+    all. The offloader's long-run adapter *quality* is itself an open item (OFFL-02).
+  - `qwen_edit`: the transformer is qfloat8-quantized unconditionally, the text encoder and VAE
+    are preprocess-only, the optimizer is 8-bit and batch is locked at 1 — which is why a 48 GB
+    card is plausible here **without the offloader at all**. `offload.blocks_to_swap` is
+    refused at any non-zero value on this family: `BlockSwapOffloader` is never constructed on
+    it on any path (all three construction sites are LTX), so a non-zero value is silently
+    ignored on Modal today. Steady-state VRAM is **unmeasured** — see the recipe below.
+  - `--gate-on-cpu` (qwen_edit) keeps the architecture gate's ~38 GiB bf16 load off the card
+    and stages the qfloat8 quantization through it block by block. It costs host RAM, not
+    accuracy: the gate runs no forward pass. `--min-free-vram-gib` (default 40) refuses before
+    any load when `torch.cuda.mem_get_info()` reports less **free** than that — the case it
+    catches is a card somebody else is already holding.
 - The runner keeps the gate discipline (dry-run gate → plan print → explicit `--approve`) even
-  though nothing is metered — the meter here is your wall-clock and an untested path.
+  though nothing is metered — the meter here is your wall-clock and an untested path. There is
+  **no cost line and no ledger**: a dollar figure for a run on your own card would be a
+  fabricated number. There is no wall-clock budget either — you are the watchdog.
+- **Measuring `qwen_edit.max_packed_rows`.** It ships at `0` (ceiling disabled) because no
+  MiB-per-row figure has been measured for Qwen-Image-Edit on any card in this program. To
+  produce one: run 20 steps at `control_slots: 1` and 20 more at `control_slots: 2` — one
+  lever, and rebuild the cache to match — read the `VRAM peak … GiB allocated` line the loop
+  logs at every checkpoint, and compute
+  `mib_per_row = (peak_2 − peak_1) × 1024 / (rows_2 − rows_1)`. Feed that, with the resident
+  figure and the usable total the plan prints, to
+  `conditioning/h3_geometry.py::max_packed_rows_for_budget` — never hand-compute the ceiling.
+  Setting the field afterwards is **your** call; nothing writes it into a config for you.
+- **Windows** is fine: every path join is `pathlib`, so a config written with forward slashes
+  resolves against a drive-letter `--weights-root` unchanged.
 
 ## How this is built
 
