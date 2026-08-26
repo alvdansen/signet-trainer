@@ -545,12 +545,9 @@ def run(
         # there is a crash and must propagate.
         preflight_done = True
 
-        from signet_trainer.data.source_keys import PRECOMPUTED_SOURCE_OUTPUT_KEYS
-        from signet_trainer.prep.manifest import _h3_manifest_rows, _h3_open_reference_image
         from signet_trainer.stages.qwen_edit import (
             QwenEditRoots,
             _noop,
-            _qwen_edit_output_rel,
             run_qwen_edit_preprocess,
             run_qwen_edit_train,
         )
@@ -574,9 +571,6 @@ def run(
             params["output_dir"] = str(paths.precomputed_root)
             summary = run_qwen_edit_preprocess(
                 roots=roots,
-                manifest_rows=_h3_manifest_rows,
-                open_image=_h3_open_reference_image,
-                qwen_output_rel=_qwen_edit_output_rel,
                 commit=_noop,
                 gate_device=gate_device,
                 **params,
@@ -589,7 +583,6 @@ def run(
             run_qwen_edit_train(
                 config,
                 roots=roots,
-                source_output_keys=PRECOMPUTED_SOURCE_OUTPUT_KEYS,
                 checkpoints_vol=None,   # the documented off-Modal case (train/loop.py guards it)
                 commit=_noop,
                 gate_device=gate_device,

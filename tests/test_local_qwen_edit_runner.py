@@ -527,6 +527,12 @@ def test_the_runner_calls_the_shared_stage_bodies_and_reimplements_nothing() -> 
     assert "run_qwen_edit_preprocess(" in source and "run_qwen_edit_train(" in source
     assert "commit=_noop" in source, "commits are no-ops off Modal, not omitted"
     assert "checkpoints_vol=None" in source, "train_loop's documented off-Modal case"
+    for threaded in ("manifest_rows=", "open_image=", "qwen_output_rel=", "source_output_keys="):
+        assert threaded not in source, (
+            f"the runner still threads {threaded!r} into the stage. The shared helpers live in "
+            f"Modal-free modules and the stage imports them itself; passing them here would be a "
+            f"second binding that can disagree with the Modal one."
+        )
     assert "qwen_edit_encode_params(config)" in source, (
         "the seventeen pre-encode kwargs must come from the SAME builder the Modal entrypoint "
         "uses, not be transcribed a second time here"
@@ -600,3 +606,42 @@ def test_the_local_mode_flag_did_not_widen_the_modal_mode_set() -> None:
     }
     assert len(modes) == 6, f"the Modal mode set is no longer six: {sorted(modes)}"
     assert "sample" in modes and "preprocess" in modes
+
+
+def test_the_multi_refusal_property_survives_the_dispatch_on_both_arms() -> None:
+    """Dispatching on family must not cost "report every reason" (refutation 5a).
+
+    ``local/runner.refusals()`` states it as a rule -- *"refusals() collects every applicable
+    reason, it does not stop at the first"* -- and ``modal/entrypoint.py`` states the same principle
+    for the Modal gaps. Checking the family FIRST is exactly how that property gets lost, so both
+    arms are pinned here:
+
+      * a family with NO local runner (``h3``) -- ``run()`` prepends the unroutable-family line to
+        ``common_refusals(config)`` rather than returning it alone;
+      * a family WITH one (``qwen_edit``) -- its own ``refusals()`` extends with the same shared
+        list, so the operator sees one block either way.
+
+    The ordering claim is structural, not incidental: ``common_refusals`` is evaluated before the
+    dispatch decision, which is what makes the first bullet possible at all.
+    """
+    import inspect
+
+    import signet_trainer.local.runner as runner_mod
+
+    # arm 1 -- no local runner for this family
+    ltx = load_config(LTX_EXAMPLE).model_copy(deep=True)
+    object.__setattr__(ltx.model, "family", "h3")
+    object.__setattr__(ltx.backup, "enabled", True)
+    shared = runner_mod.common_refusals(ltx)
+    assert any("backup.enabled" in b for b in shared), shared
+
+    # arm 2 -- a family WITH a runner reaches the identical shared list
+    qwen = _doctored(backup={"enabled": True})
+    assert any("backup.enabled" in b for b in refusals(qwen, mode="train"))
+
+    # and the order is the one that makes arm 1 work: common_refusals is read before the table is.
+    source = inspect.getsource(runner_mod.run)
+    assert source.index("common_refusals(config)") < source.index("if target != __name__"), (
+        "common_refusals must be evaluated before the dispatch hands the config away, or an "
+        "unroutable family gets one line where it used to get every applicable one"
+    )
