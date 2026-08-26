@@ -1,0 +1,138 @@
+# Local (off-Modal) qwen_edit — "The Shepherd" round 1, on ONE workstation card.
+#
+# THE TRAINING RECIPE IS UNCHANGED from configs/qwen_edit_phase1.yaml — rank/alpha 42/42, lr 5e-5
+# constant, adamw8bit, bf16, gradient checkpointing, batch 1, grad_accum 1, seed 42, 5000 steps,
+# checkpoint_every 250. What differs is GEOMETRY, PROMPTS and OUTPUT_DIR, which belong to the
+# shepherd set rather than to embe, plus the paths and the (omitted) modal: block.
+#
+# The three geometry changes, and why each one is not a recipe change:
+#
+#   1. training_dims [1344, 768, 1] and the matching 1344x768x1 bucket. The shepherd plates are
+#      16:9-ish, not square. The embe config's 1024x1024 would fit every frame to a square canvas —
+#      the target is the image the loss is computed against, so squaring it trains against a
+#      re-framed picture. NOTE that signet is DIFFUSERS-CORRECT here (ratio = W/H) where ai-toolkit
+#      computes H/W and transposes every non-square control; the two agree exactly on square
+#      sources, so a non-square corpus is the first place that choice is observable. Adapters
+#      trained under the two are not numerically interchangeable on non-square controls.
+#   2. control_slots 1 / control_dirs ["input"]. The shepherd pairs are ONE unpainted generated
+#      drawing in, her painted version out. embe ships two reference dirs (refs_a / refs_b) and
+#      declares two slots; a second slot here would be blank-padded on every row and would buy
+#      4032 packed rows of nothing per sample.
+#   3. Because of (1) and (2) the packed sequence is 8320 rows, not embe's 12544: target 4032 +
+#      one control slot 4032 + text 256. `--dry-run-only` prints the breakdown at $0; do not
+#      re-derive it by hand.
+#
+# caption_dropout_rate 0.2 IS a deliberate departure from the embe proof config's 0.0, and it is
+# legal now rather than novel: signet's dropout is live (text payload version 2 carries the
+# empty-caption pair per sample, and the draw is stateless over (sample, step, training.seed)), so
+# this is a config edit. It needs a version-2 precomputed root — which is what `--mode preprocess`
+# below writes — and the train stage's reader guard refuses a pre-dropout root before the
+# transformer load rather than at whichever step the first draw fires.
+#
+# Run it, in this order, from the repo root:
+#
+#   python -m signet_trainer.local --config configs/local/qwen_edit_shepherd_r1.local.yaml \
+#       --weights-root /mnt/nvme/weights --mode preprocess --dry-run-only     # free: plan only
+#   python -m signet_trainer.local --config configs/local/qwen_edit_shepherd_r1.local.yaml \
+#       --weights-root /mnt/nvme/weights --mode preprocess --gate-on-cpu --approve
+#   python -m signet_trainer.local --config configs/local/qwen_edit_shepherd_r1.local.yaml \
+#       --weights-root /mnt/nvme/weights --mode train --gate-on-cpu --approve
+#
+# Paths below are POSIX because that is where this run happens. On Windows use drive-letter paths
+# (C:/weights/...); every join in the local runner is pathlib, and forward slashes are fine.
+
+training_dims: [1344, 768, 1]
+
+data:
+  # Plain local directories. data.metadata_path and data.preprocessed_data_root are bare `str`
+  # fields with NO /dataset prefix validator, and the qwen entrypoint arm forwards both RAW, so no
+  # new config key is needed to run off Modal.
+  metadata_path: /mnt/nvme/data/shepherd_edit/metadata.jsonl
+  preprocessed_data_root: /mnt/nvme/data/.precomputed_shepherd_edit_r1
+  batch_size: 1
+  resolution_buckets:
+    - 1344x768x1
+
+lora:
+  # HARD LOCK, and inherited: 42/42 is the chain's rank and a chain cannot survive a rank change.
+  rank: 42
+  alpha: 42
+  dropout: 0.0
+  # target_modules omitted on purpose -> the family default 14-leaf regex (840 modules).
+
+training:
+  max_steps: 5000
+  learning_rate: 5.0e-5
+  weight_decay: 0.01
+  optimizer: adamw8bit
+  betas: [0.9, 0.999]
+  eps: 1.0e-8
+  max_grad_norm: 1.0
+  gradient_accumulation_steps: 1
+  scheduler: constant
+  warmup_steps: 0
+  checkpoint_every: 250
+  mixed_precision: bf16
+  gradient_checkpointing: true
+  seed: 42
+  # checkpoint_expected_minutes DELIBERATELY UNSET. It is a liveness deadline calibrated for
+  # Modal's retry semantics, which a local run does not have, and the local runner REFUSES it: an
+  # armed deadline that trips before the first in-run checkpoint kills a healthy run with no way
+  # to resume. Locally you are the watchdog.
+
+model:
+  family: qwen_edit
+  # Diffusers SUBDIRECTORIES of one snapshot, resolved against --weights-root. Directories, not
+  # bare .safetensors: from_single_file would need an explicit config_source because diffusers'
+  # infer_diffusers_model_type has no Qwen branch on the pinned version.
+  pipeline_root_id: qwen-image-edit-2511
+  model_id: qwen-image-edit-2511/transformer
+  text_encoder_id: qwen-image-edit-2511/text_encoder
+  vae_id: qwen-image-edit-2511/vae
+
+qwen_edit:
+  control_slots: 1
+  # POSITIONAL: input -> ctrl_img_1. The unpainted generated frame that was already in the layers.
+  control_dirs: ["input"]
+  blank_slots: []
+  blank_slot_fill: black
+  control_area_px: 1048576     # VAE_IMAGE_SIZE       — the VAE channel
+  condition_area_px: 147456    # CONDITION_IMAGE_SIZE — the Qwen2.5-VL channel, NOT the VAE
+  prompt_tokens_estimate: 256
+  text_embed_dim: 3584         # asserted against txt_in at load; not trusted from here
+  rank_alpha_lock: 42
+  # 0 = CEILING DISABLED, and that is the honest default: no MiB-per-row figure has been measured
+  # for Qwen-Image-Edit on any card in this program. This run is the measurement. Setting it is
+  # the operator's call afterwards — nothing writes it here.
+  max_packed_rows: 0
+  caption_dropout_rate: 0.2
+  cache_text_embeddings: true
+  # content, not path: the control images ride the Qwen2.5-VL text embeddings on this arch, so a
+  # caption-keyed cache would serve a stale embedding after a control image changed.
+  control_cache_key_mode: content
+
+offload:
+  # 0 and refused at any other value on this family: BlockSwapOffloader is never constructed on the
+  # qwen path, so a non-zero here promises something no code reads.
+  blocks_to_swap: 0
+
+# No `modal:` block. SignetConfig gives it a default_factory, so omitting it entirely is legal and
+# is the honest shape for a config that will never be dispatched.
+
+validation:
+  interval: 250
+  frame_count: 1               # REQUIRED — the shared default is 49, an LTX clip length
+  width: 1344
+  height: 768
+  guidance_scale: 4.0
+  num_samples: 1
+  seed: 42
+  in_loop_sampling: false      # refused locally anyway: qwen_edit passes no on_checkpoint callback
+  prompts:
+    - "Repaint this drawing in the finished style: flat painted colour under the existing lineart, mid-sunrise light."
+
+conditioning:
+  mode: none                   # qwen_edit conditioning IS the multi-slot control mechanism above
+
+seed: 42
+output_dir: outputs/qwen_edit_shepherd_r1
