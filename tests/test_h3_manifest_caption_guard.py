@@ -29,7 +29,12 @@ from pathlib import Path
 import pytest
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
-_FNS = _REPO_ROOT / "src" / "signet_trainer" / "modal" / "fns.py"
+#: The helper's home. It moved out of ``modal/fns.py`` when the local qwen_edit runner needed to
+#: hand the SAME manifest reader to the SAME pre-encode body off Modal — ``modal/fns.py`` cannot be
+#: imported without the Modal SDK. ``fns.py`` imports it back under this exact name, so every H3
+#: call site is unchanged; only the file these two scans read is. Every assertion below is
+#: byte-identical, including the adjacency slice (``prep/manifest.py`` keeps the two defs in order).
+_FNS = _REPO_ROOT / "src" / "signet_trainer" / "prep" / "manifest.py"
 
 
 def _manifest_rows():
@@ -42,7 +47,7 @@ def _manifest_rows():
         ],
         type_ignores=[],
     )
-    assert len(module.body) == 1, "_h3_manifest_rows is not a top-level def in fns.py"
+    assert len(module.body) == 1, "_h3_manifest_rows is not a top-level def in prep/manifest.py"
     namespace: dict = {}
     exec(compile(ast.fix_missing_locations(module), "<fns-slice>", "exec"), namespace)  # noqa: S102
     return namespace["_h3_manifest_rows"]

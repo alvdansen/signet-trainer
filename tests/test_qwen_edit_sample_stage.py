@@ -22,7 +22,11 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-_FNS = REPO_ROOT / "src" / "signet_trainer" / "modal" / "fns.py"
+#: The stage BODY. It used to be inlined in ``modal/fns.py::qwen_edit_sample``; PR-A moved it to a
+#: Modal-free package so a local run drives the identical order of operations, leaving ``fns.py``
+#: with a thin gated wrapper. Every assertion below is unchanged — only the file they read is.
+_STAGE_SOURCE = REPO_ROOT / "src" / "signet_trainer" / "stages" / "qwen_edit.py"
+_STAGE_DEF = "def run_qwen_edit_sample("
 _ENTRYPOINT = REPO_ROOT / "src" / "signet_trainer" / "modal" / "entrypoint.py"
 _EXAMPLE_CONFIG = REPO_ROOT / "configs" / "qwen_image_edit.example.yaml"
 
@@ -36,9 +40,9 @@ def _strip_comments_and_docstrings(src: str) -> str:
 
 
 def _sample_stage_code() -> str:
-    """The EXECUTABLE body of ``qwen_edit_sample`` — decorator excluded, prose stripped."""
-    src = _FNS.read_text(encoding="utf-8")
-    start = src.index("def qwen_edit_sample(")
+    """The EXECUTABLE body of the sample stage — signature line included, prose stripped."""
+    src = _STAGE_SOURCE.read_text(encoding="utf-8")
+    start = src.index(_STAGE_DEF)
     return _strip_comments_and_docstrings(src[start:])
 
 
@@ -195,7 +199,7 @@ def test_the_modal_stage_reads_the_same_field_names_the_entrypoint_gaps_name() -
     stage = _sample_stage_code()
     for field in (_QWEN_EDIT_BAND_FIELD, _QWEN_EDIT_INPUTS_FIELD):
         assert f'"{field}"' in stage, (
-            f"modal/fns.py::qwen_edit_sample must read {field!r} — the entrypoint refuses its "
+            f"the qwen_edit sample stage must read {field!r} — the entrypoint refuses its "
             "absence at $0 and the stage is the in-container mirror of that refusal"
         )
 
@@ -345,11 +349,14 @@ def test_the_stage_gates_the_architecture_before_it_quantizes_injects_or_renders
 def test_the_stage_commits_the_volume_and_resumes_what_already_landed() -> None:
     """commit-or-vanish per image + skip-if-non-empty — the h3_sample per-clip precedent."""
     stage = _sample_stage_code()
-    assert stage.count("checkpoints_vol.commit()") >= 2, (
+    # ``commit()`` / ``reload()``, not ``checkpoints_vol.commit()``: the Volume is a PARAMETER of
+    # the extracted body (``commit=checkpoints_vol.commit`` from the Modal wrapper, a no-op locally),
+    # so the body can no longer name a Volume it cannot see. The property asserted is unchanged.
+    assert stage.count("commit()") >= 2, (
         "a single commit at the end loses every rendered cell to a preemption; h3_sample commits "
         "per clip for exactly this reason"
     )
-    assert "checkpoints_vol.reload()" in stage, "the band is resolved against a re-read Volume"
+    assert "reload()" in stage, "the band is resolved against a re-read Volume"
     assert "st_size > 0" in stage, (
         "resume must require a NON-EMPTY file: a container killed mid-save leaves a 0-byte image, "
         "and skipping that would put a corrupt cell in the grid"

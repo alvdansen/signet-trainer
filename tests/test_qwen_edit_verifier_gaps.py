@@ -31,6 +31,10 @@ SRC = REPO_ROOT / "src"
 #: ``models/qwen_edit_pipeline.py`` joined 2026-08-09 with the render slice — it holds the generation
 #: pipeline assembly, the §8 inference recipe and the scheduler pin, and it is registered here so the
 #: silent-no-op scan, the actionable-refusal scan and the co-import probe all cover it too.
+#: ``stages/qwen_edit*.py`` joined when the three stage BODIES and the two ``$0`` gates' cores moved
+#: out of ``modal/fns.py`` / ``modal/entrypoint.py``. Registering them is not bookkeeping: both of
+#: those files are in ``QWEN_TOUCHED_MODULES`` below, so without these two entries the scans would
+#: silently stop covering the several hundred lines that left them.
 QWEN_NEW_MODULES = (
     "src/signet_trainer/models/qwen_edit_loader.py",
     "src/signet_trainer/models/qwen_edit_pipeline.py",
@@ -38,7 +42,16 @@ QWEN_NEW_MODULES = (
     "src/signet_trainer/train/qwen_edit_step.py",
     "src/signet_trainer/train/family_hooks.py",
     "src/signet_trainer/inference/qwen_edit_layout.py",
+    "src/signet_trainer/stages/qwen_edit.py",
+    "src/signet_trainer/stages/qwen_edit_gaps.py",
 )
+
+#: Functions whose ENTIRE contract is to do nothing. Listed by (file, name) so the exemption cannot
+#: quietly grow into a licence. ``stages.qwen_edit._noop`` is the off-Modal ``commit`` / ``reload``:
+#: off Modal a written file IS the durable artifact, so there is no publish step — nothing is
+#: missing and nothing lands later. That is the opposite of what this scan hunts, which is a GAP
+#: wearing the shape of code, and the Modal wrapper overrides it with the real Volume method anyway.
+_DELIBERATE_NO_OPS = {("src/signet_trainer/stages/qwen_edit.py", "_noop")}
 
 #: The modules family #3 edited in place. ADDITIVE-ONLY is asserted elsewhere (byte-identical
 #: dry-run output across all 17 configs); these are scanned here only for silent no-ops.
@@ -138,15 +151,18 @@ def test_every_symbol_the_modal_qwen_arms_import_actually_resolves() -> None:
     # the readiness table is only readable where the SDK is installed. Rather than skip the whole
     # test on the SDK-free interpreter — which is the one the dry-run contract targets — the table
     # is read from the AST, which needs nothing but the file. Same data, no import.
-    entrypoint_src = (REPO_ROOT / "src/signet_trainer/modal/entrypoint.py").read_text(
+    # The table moved to ``stages/qwen_edit_gaps.py`` when the local runner needed to read it too
+    # (``modal/entrypoint.py`` imports the Modal SDK, so nothing outside ``modal/`` could).
+    # ``entrypoint.py`` imports it back under its own name; only the file this scan reads changed.
+    entrypoint_src = (REPO_ROOT / "src/signet_trainer/stages/qwen_edit_gaps.py").read_text(
         encoding="utf-8"
     )
     declared_gaps: set[str] = set()
     for node in ast.walk(ast.parse(entrypoint_src)):
-        if isinstance(node, ast.AnnAssign) and getattr(node.target, "id", "") == "_QWEN_EDIT_STAGE_MODULES":
+        if isinstance(node, ast.AnnAssign) and getattr(node.target, "id", "") == "QWEN_EDIT_STAGE_MODULES":
             for value in ast.literal_eval(node.value).values():  # type: ignore[arg-type]
                 declared_gaps.update(value)
-    assert declared_gaps, "could not read _QWEN_EDIT_STAGE_MODULES out of modal/entrypoint.py"
+    assert declared_gaps, "could not read QWEN_EDIT_STAGE_MODULES out of stages/qwen_edit_gaps.py"
 
     imports = _cross_slice_imports()
     assert imports, "no qwen imports found in the Modal layer — the AST scan is broken, not clean"
@@ -344,7 +360,7 @@ def test_no_qwen_module_contains_a_silent_no_op(rel: str) -> None:
                 and isinstance(body[0].value.value, str)
             ):
                 body = body[1:]
-            if not body:
+            if not body and (rel, node.name) not in _DELIBERATE_NO_OPS:
                 offenders.append(f"{node.lineno}: {node.name}() has a docstring and nothing else")
             elif len(body) == 1:
                 stmt = body[0]

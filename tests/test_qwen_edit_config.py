@@ -572,8 +572,11 @@ def test_the_train_stage_threads_timestep_weighting_from_the_config() -> None:
     stage that cannot run without ~40.9 GiB of weights. A field that parses but never reaches the
     builder would leave the ablation exactly as unreachable as it was before, while LOOKING landed.
     """
+    # The stage BODY. It used to be inlined in ``modal/fns.py::qwen_edit_train``; PR-A moved it to a
+    # Modal-free package so a local run threads the identical config values, leaving ``fns.py`` with
+    # a thin gated wrapper. The assertion is unchanged — only the file it reads is.
     stage = (
-        Path(__file__).resolve().parents[1] / "src/signet_trainer/modal/fns.py"
+        Path(__file__).resolve().parents[1] / "src/signet_trainer/stages/qwen_edit.py"
     ).read_text(encoding="utf-8")
     assert "timestep_weighting=config.qwen_edit.timestep_weighting" in stage, (
         "qwen_edit_train no longer threads timestep_weighting from the config — the field is back "
