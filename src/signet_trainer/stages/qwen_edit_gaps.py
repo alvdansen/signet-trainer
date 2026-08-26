@@ -27,6 +27,27 @@ if TYPE_CHECKING:  # pragma: no cover — annotations only
     from collections.abc import Mapping
 
 
+def qwen_edit_missing_stage_modules(
+    mode: str, *, stage_modules: Mapping[str, tuple[str, ...]]
+) -> list[str]:
+    """The modules ``mode``'s stage imports that do not exist in this tree. Empty == ready.
+
+    Split out of :func:`qwen_edit_stage_readiness` so a caller that COLLECTS refusals rather than
+    raising one can ask the same question. The Modal entrypoint aborts on the first answer with a
+    ``SystemExit`` because that is what a pre-dispatch gate does; ``local/`` reports every reason a
+    config cannot run in one block, so it needs the list, not the exception. One implementation,
+    two presentations — the alternative was catching ``SystemExit`` to read a message out of it.
+
+    ``importlib.util.find_spec`` rather than a real import, for the reason
+    :func:`qwen_edit_stage_readiness` states: it answers "does this module exist?" WITHOUT
+    executing it, so a module whose body legitimately needs a container-only dependency cannot
+    produce a FALSE refusal on a laptop.
+    """
+    import importlib.util  # noqa: PLC0415 — local; nothing else in this module needs importlib
+
+    return [name for name in stage_modules[mode] if importlib.util.find_spec(name) is None]
+
+
 def qwen_edit_stage_readiness(
     mode: str, *, stage_modules: Mapping[str, tuple[str, ...]]
 ) -> None:
@@ -48,13 +69,7 @@ def qwen_edit_stage_readiness(
     imported: that table has to stay a real annotated dict literal in ``entrypoint.py`` because
     ``tests/test_qwen_edit_verifier_gaps.py`` AST-reads it out of that file by name.
     """
-    import importlib.util  # noqa: PLC0415 — local; nothing else in this module needs importlib
-
-    missing = [
-        name
-        for name in stage_modules[mode]
-        if importlib.util.find_spec(name) is None
-    ]
+    missing = qwen_edit_missing_stage_modules(mode, stage_modules=stage_modules)
     if missing:
         raise SystemExit(
             f"[signet-entrypoint] the qwen_edit {mode!r} stage imports {missing}, which do not "
@@ -345,3 +360,52 @@ def _qwen_edit_config_gaps(cfg: object, *, mode: str) -> list[str]:
             )
 
     return gaps
+
+
+def qwen_edit_encode_params(cfg: object) -> dict[str, object]:
+    """EVERY required kwarg of the ``qwen_edit`` PRE-ENCODE stage, read off a validated config.
+
+    Moved out of ``modal/entrypoint._qwen_edit_encode_params`` so the local runner threads the
+    IDENTICAL seventeen values instead of transcribing them a second time. Seventeen field reads
+    kept in two places is exactly the drift ``_h3_encode_params`` has a structural test for
+    (``tests/test_h3_entrypoint_gate.py``) — ``tests/test_qwen_edit_encode_params.py`` is that
+    test for this one, and it compares these keys against ``run_qwen_edit_preprocess``'s own
+    required parameters rather than against a hand-written list.
+
+    PURE, and deliberately gate-free: it reads fields and returns a dict. The caller owns the
+    refusals — the Modal entrypoint raises ``SystemExit`` on the first problem because that is
+    what a pre-dispatch gate does, and ``local/`` collects every reason into one block. Read
+    ONLY fields that exist on the loaded config, and read them HERE — bound to a local, before
+    the dispatch — never inline inside a ``.spawn(`` expression (09-07 T3).
+    """
+    width, height, _frames = cfg.training_dims
+    return {
+        # cfg.data — where the manifest is read from and where the three qwen_edit_* sources land.
+        "metadata_path": cfg.data.metadata_path,
+        "output_dir": cfg.data.preprocessed_data_root,
+        # ⛔ UNREACHABLE until gap (2) lands; the refusal above fires first. Spelled out rather than
+        #    omitted so the shape of the threading is reviewable now.
+        "control_dirs": tuple(getattr(cfg.qwen_edit, "control_dirs", ())),
+        "blank_slots": tuple(getattr(cfg.qwen_edit, "blank_slots", ())),
+        # cfg.qwen_edit — the locked recipe values, every one a documented field (D-NOHARDCODE).
+        "control_slots": cfg.qwen_edit.control_slots,
+        "blank_slot_fill": cfg.qwen_edit.blank_slot_fill,
+        # ⚠ TWO DIFFERENT BUDGETS for the SAME image, and conflating them is the family's easiest
+        #   mistake: control_area_px (1024²) is the VAE channel, condition_area_px (384²) is the
+        #   Qwen2.5-VL channel. Threaded as two parameters so neither can stand in for the other.
+        "control_area_px": cfg.qwen_edit.control_area_px,
+        "condition_area_px": cfg.qwen_edit.condition_area_px,
+        "control_cache_key_mode": cfg.qwen_edit.control_cache_key_mode,
+        "cache_text_embeddings": cfg.qwen_edit.cache_text_embeddings,
+        # Threaded so the arch gate CHECKS the config's [UNVERIFIED] 3584 against the live txt_in
+        # rather than believing it — the field's own description says the loading pass must.
+        "text_embed_dim": cfg.qwen_edit.text_embed_dim,
+        # training_dims is [W, H, F]; F is pinned to exactly 1 on this IMAGE family.
+        "target_width": width,
+        "target_height": height,
+        # cfg.model — the component paths under WEIGHTS_DIR (the CALLER composes them Modal-side).
+        "model_id": cfg.model.model_id,
+        "vae_id": cfg.model.vae_id,
+        "text_encoder_id": cfg.model.text_encoder_id,
+        "pipeline_root_id": cfg.model.pipeline_root_id,
+    }

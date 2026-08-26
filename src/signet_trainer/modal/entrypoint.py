@@ -49,6 +49,7 @@ from signet_trainer.stages.qwen_edit_gaps import (
     _QWEN_EDIT_INPUTS_FIELD,
     _qwen_edit_config_gaps,
     _qwen_edit_render_request,
+    qwen_edit_encode_params,
     qwen_edit_stage_readiness,
 )
 
@@ -547,37 +548,7 @@ def _qwen_edit_encode_params(cfg: object) -> dict[str, object] | None:
     # Raises on every gap at once. Kept BEFORE the dict build so a missing field cannot surface as a
     # confusing AttributeError from inside the comprehension below.
     _qwen_edit_refuse_on_gaps(cfg, mode="preprocess")
-    width, height, _frames = cfg.training_dims
-    return {
-        # cfg.data — where the manifest is read from and where the three qwen_edit_* sources land.
-        "metadata_path": cfg.data.metadata_path,
-        "output_dir": cfg.data.preprocessed_data_root,
-        # ⛔ UNREACHABLE until gap (2) lands; the refusal above fires first. Spelled out rather than
-        #    omitted so the shape of the threading is reviewable now.
-        "control_dirs": tuple(getattr(cfg.qwen_edit, "control_dirs", ())),
-        "blank_slots": tuple(getattr(cfg.qwen_edit, "blank_slots", ())),
-        # cfg.qwen_edit — the locked recipe values, every one a documented field (D-NOHARDCODE).
-        "control_slots": cfg.qwen_edit.control_slots,
-        "blank_slot_fill": cfg.qwen_edit.blank_slot_fill,
-        # ⚠ TWO DIFFERENT BUDGETS for the SAME image, and conflating them is the family's easiest
-        #   mistake: control_area_px (1024²) is the VAE channel, condition_area_px (384²) is the
-        #   Qwen2.5-VL channel. Threaded as two parameters so neither can stand in for the other.
-        "control_area_px": cfg.qwen_edit.control_area_px,
-        "condition_area_px": cfg.qwen_edit.condition_area_px,
-        "control_cache_key_mode": cfg.qwen_edit.control_cache_key_mode,
-        "cache_text_embeddings": cfg.qwen_edit.cache_text_embeddings,
-        # Threaded so the arch gate CHECKS the config's [UNVERIFIED] 3584 against the live txt_in
-        # rather than believing it — the field's own description says the loading pass must.
-        "text_embed_dim": cfg.qwen_edit.text_embed_dim,
-        # training_dims is [W, H, F]; F is pinned to exactly 1 on this IMAGE family.
-        "target_width": width,
-        "target_height": height,
-        # cfg.model — the component paths under WEIGHTS_DIR (the CALLER composes them Modal-side).
-        "model_id": cfg.model.model_id,
-        "vae_id": cfg.model.vae_id,
-        "text_encoder_id": cfg.model.text_encoder_id,
-        "pipeline_root_id": cfg.model.pipeline_root_id,
-    }
+    return qwen_edit_encode_params(cfg)
 
 
 # --------------------------------------------------------------------------------------------------
