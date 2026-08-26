@@ -24,11 +24,22 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from signet_trainer.local import BETA_BANNER, ROADMAP_ISSUE
+from signet_trainer.local import (
+    BETA_BANNER,
+    DEFAULT_MIN_FREE_VRAM_GIB,
+    LOCAL_RUNNERS_BY_FAMILY,
+    ROADMAP_ISSUE,
+)
 
 #: The support matrix the refusal gate enforces. A loud refusal beats a silent half-run.
 SUPPORTED_FAMILY = "ltx"
 SUPPORTED_CONDITIONING_MODES = ("none", "single_frame", "multi_frame")
+
+#: The ONE ``--mode`` this family's local path serves. LTX pre-encoding is still a roadmap item and
+#: there is no local LTX sample arm, so any other mode is refused BY NAME rather than ignored --
+#: ``--mode`` is a shared flag on one parser (there is one local CLI, not one per family) and a flag
+#: a family cannot honour must say so.
+SUPPORTED_MODE = "train"
 
 #: Exit codes (contract, mirrors the watcher convention of distinct terminal codes).
 EXIT_REFUSED = 2
@@ -38,6 +49,54 @@ EXIT_NOT_APPROVED = 3
 # default exit status for an uncaught exception; naming it here makes it a documented contract
 # like the other two codes rather than an accident of not catching anything.
 EXIT_CRASHED = 1
+
+
+def common_refusals(config: Any) -> list[str]:
+    """Reasons that hold for EVERY family's local path, so no family restates them.
+
+    Three knobs whose Modal semantics simply do not exist off Modal. Each was found the same
+    way (issue #30 findings #3 and #6): the field parses, the run proceeds, and the behaviour it
+    promises never happens -- the silently-ignored-config-block class the schema doctrine
+    forbids. They live here rather than inside one family's ``refusals()`` because the second
+    family would otherwise copy the reasoning, and a copied refusal is one that drifts.
+
+    Called FIRST by ``run()``, before the family dispatch, so a config whose family has no local
+    path at all still gets every other applicable line instead of a bare 'unsupported family'.
+
+    Pure + CPU-only like every refusal here: unit tests assert each one with no torch installed,
+    and a refused config must never reach an import that needs it.
+    """
+    out: list[str] = []
+    if getattr(config.conditioning, "frozen_adapter_path", None):
+        out.append(
+            "conditioning.frozen_adapter_path is set: frozen-adapter stacking is not wired on "
+            f"the local path yet -- {ROADMAP_ISSUE}"
+        )
+    # Issue #30 finding #3: checkpoint_expected_minutes is a MODAL-calibrated liveness deadline
+    # (train/loop.py's watchdog assumes the Modal `train()` F9-retry can resume in-dir after a
+    # trip). The local runner never retries -- a config copied from a Modal campaign (e.g. the
+    # README's own ltx23_lora.example.yaml, where max_steps < checkpoint_every so NO in-run
+    # checkpoint ever commits) deterministically kills an otherwise-healthy run with no recovery.
+    if getattr(config.training, "checkpoint_expected_minutes", None) is not None:
+        out.append(
+            f"training.checkpoint_expected_minutes={config.training.checkpoint_expected_minutes!r} "
+            "is set: this liveness deadline is calibrated for Modal's retry semantics, which the "
+            "local runner does not have -- an armed deadline that trips before the first in-run "
+            "checkpoint commits kills a healthy run with no way to resume. Unset it (or ensure "
+            "checkpoint_every << max_steps) for local runs."
+        )
+    # Issue #30 finding #6: BackupConfig promises "ALL backup activity is gated on this", but the
+    # only implementation enumerates the Modal checkpoints Volume -- a local run's checkpoints live
+    # on the workstation disk and are never seen. Silently passing this is the exact
+    # silently-ignored-config-block class the multi_frame refusal above already forbids.
+    if getattr(config.backup, "enabled", False):
+        out.append(
+            "backup.enabled=true: checkpoint backup mirrors the Modal checkpoints Volume ONLY -- "
+            "a local run's checkpoints are never enumerated, so even `--mode backup` would report "
+            "success while mirroring nothing. Disable backup for local runs (mirror your "
+            "checkpoints manually if you need an off-disk copy)."
+        )
+    return out
 
 
 def refusals(config: Any) -> list[str]:
@@ -81,11 +140,6 @@ def refusals(config: Any) -> list[str]:
             f"ic_lora/inpaint/audio_to_video need their 3-source dataset + preflight discipline "
             f"ported (and tested) -- {ROADMAP_ISSUE}"
         )
-    if getattr(config.conditioning, "frozen_adapter_path", None):
-        out.append(
-            "conditioning.frozen_adapter_path is set: frozen-adapter stacking is not wired on "
-            f"the local path yet -- {ROADMAP_ISSUE}"
-        )
     if config.validation.in_loop_sampling:
         out.append(
             "validation.in_loop_sampling=true: the in-loop sampler needs the two-phase cached-"
@@ -101,30 +155,9 @@ def refusals(config: Any) -> list[str]:
             "self-conditions and would silently ignore them. Remove conditioning_items from the "
             "training config (keyframe items belong in the sample config)."
         )
-    # Issue #30 finding #3: checkpoint_expected_minutes is a MODAL-calibrated liveness deadline
-    # (train/loop.py's watchdog assumes the Modal `train()` F9-retry can resume in-dir after a
-    # trip). The local runner never retries -- a config copied from a Modal campaign (e.g. the
-    # README's own ltx23_lora.example.yaml, where max_steps < checkpoint_every so NO in-run
-    # checkpoint ever commits) deterministically kills an otherwise-healthy run with no recovery.
-    if getattr(config.training, "checkpoint_expected_minutes", None) is not None:
-        out.append(
-            f"training.checkpoint_expected_minutes={config.training.checkpoint_expected_minutes!r} "
-            "is set: this liveness deadline is calibrated for Modal's retry semantics, which the "
-            "local runner does not have -- an armed deadline that trips before the first in-run "
-            "checkpoint commits kills a healthy run with no way to resume. Unset it (or ensure "
-            "checkpoint_every << max_steps) for local runs."
-        )
-    # Issue #30 finding #6: BackupConfig promises "ALL backup activity is gated on this", but the
-    # only implementation enumerates the Modal checkpoints Volume -- a local run's checkpoints live
-    # on the workstation disk and are never seen. Silently passing this is the exact
-    # silently-ignored-config-block class the multi_frame refusal above already forbids.
-    if getattr(config.backup, "enabled", False):
-        out.append(
-            "backup.enabled=true: checkpoint backup mirrors the Modal checkpoints Volume ONLY -- "
-            "a local run's checkpoints are never enumerated, so even `--mode backup` would report "
-            "success while mirroring nothing. Disable backup for local runs (mirror your "
-            "checkpoints manually if you need an off-disk copy)."
-        )
+    # The family-agnostic reasons, appended so every applicable line is reported together --
+    # refusals() collects every reason, it does not stop at the first.
+    out.extend(common_refusals(config))
     return out
 
 
@@ -211,8 +244,19 @@ def run(
     output_root: str = ".",
     approve: bool = False,
     dry_run_only: bool = False,
+    mode: str = SUPPORTED_MODE,
+    dataset_root: str | None = None,
+    gate_on_cpu: bool = False,
+    min_free_vram_gib: float = DEFAULT_MIN_FREE_VRAM_GIB,
 ) -> int:
-    """Drive one local training run. Returns a process exit code (0 ok).
+    """Drive one local run: dispatch on ``model.family``, then the ltx path. Exit code (0 ok).
+
+    ``mode`` / ``dataset_root`` / ``gate_on_cpu`` / ``min_free_vram_gib`` are the SHARED CLI's
+    flags. This function is also the dispatcher, so it accepts all of them and forwards them to
+    whichever family owns the config. The ltx path itself honours only ``mode`` (and refuses
+    anything but ``train``); the other three are qwen_edit's and are inert here rather than
+    silently accepted -- an ltx config that passes them changes nothing and says nothing, which is
+    correct, because they describe a residency plan this family's loader does not have.
 
     Issue #30 finding #4: ``FileNotFoundError`` is only ever turned into ``EXIT_REFUSED`` while
     ``preflight_done`` is False. A bad config/weights/data path raised BEFORE approval is this
@@ -229,7 +273,55 @@ def run(
     try:
         config = load_config(config_path)
 
+        # ── FAMILY DISPATCH ──────────────────────────────────────────────────────────────────────
+        # HERE, and not in ``main()``: ``main()`` never loads a config (it parses argv and calls
+        # ``run``), so a dispatch up there would have to load one -- which moves a bad --config path
+        # from EXIT_REFUSED (a clean line, below) to EXIT_CRASHED, prints the banner after the
+        # failure instead of before it, and breaks the monkeypatched-``run`` test that drives
+        # ``main(["--config", "whatever.yaml"])`` against a file that does not exist.
+        #
+        # ``common_refusals`` runs BEFORE the dispatch so an unroutable family still reports every
+        # other applicable line: refusals() collects every reason, it does not stop at the first,
+        # and that property must not be lost just because the family is the first thing checked.
+        target = LOCAL_RUNNERS_BY_FAMILY.get(config.model.family)
+        if target is None:
+            blockers = [
+                f"model.family={config.model.family!r}: there is no local runner for this family. "
+                f"Local paths exist for {sorted(LOCAL_RUNNERS_BY_FAMILY)}; h3 and wan are roadmap "
+                f"items -- {ROADMAP_ISSUE}",
+                *common_refusals(config),
+            ]
+            print("[signet-local] REFUSED -- this config is outside the local-beta support matrix:")
+            for b in blockers:
+                print(f"  x {b}")
+            return EXIT_REFUSED
+        if target != __name__:
+            # The family owns the rest, including its OWN preflight_done split and exit codes. It
+            # re-loads the config from the same path rather than taking the object: that keeps each
+            # family's ``run()`` callable on its own (which is how the tests drive them) and keeps
+            # one loader call per runner instead of a half-initialised handoff.
+            import importlib
+
+            return importlib.import_module(target).run(
+                config_path,
+                weights_root=weights_root,
+                output_root=output_root,
+                approve=approve,
+                dry_run_only=dry_run_only,
+                mode=mode,
+                dataset_root=dataset_root,
+                gate_on_cpu=gate_on_cpu,
+                min_free_vram_gib=min_free_vram_gib,
+            )
+
         blockers = refusals(config)
+        if mode != SUPPORTED_MODE:
+            blockers.append(
+                f"--mode {mode!r}: the local ltx path serves --mode {SUPPORTED_MODE!r} only. Local "
+                f"pre-encoding is a roadmap item (encode via the gated Modal preprocess and "
+                f"`modal volume get` the result), and there is no local ltx sample arm at all "
+                f"-- {ROADMAP_ISSUE}"
+            )
         if blockers:
             print("[signet-local] REFUSED -- this config is outside the local-beta support matrix:")
             for b in blockers:
@@ -497,7 +589,8 @@ def main(argv: list[str] | None = None) -> int:
 
     ap = argparse.ArgumentParser(
         prog="python -m signet_trainer.local",
-        description="Local (off-Modal) LTX LoRA training -- BETA / UNTESTED. See issue #25.",
+        description="Local (off-Modal) LoRA training -- BETA / UNTESTED. The family in the config "
+                    "picks the runner (ltx / qwen_edit). See issue #25.",
     )
     ap.add_argument("--config", required=True, help="run config YAML (same schema as Modal runs)")
     ap.add_argument("--weights-root", default=None,
@@ -510,6 +603,32 @@ def main(argv: list[str] | None = None) -> int:
                          "the full plan first)")
     ap.add_argument("--dry-run-only", action="store_true",
                     help="stop after the refusal gate + shape gate + plan print; run nothing")
+    # ⚠ THIS --mode IS THE LOCAL CLI'S, AND IT IS NOT THE MODAL ONE. modal/entrypoint.py's mode set
+    # is pinned at six by two structural tests (tests/test_skill_entrypoint_coverage.py and
+    # tests/test_h3_entrypoint_gate.py); both AST-parse modal/entrypoint.py and neither reads this
+    # file, so adding a mode here cannot widen that set. The WORD is deliberately reused rather
+    # than invented ("--stage"): one vocabulary across both paths beats two that mean the same
+    # thing. Default `train` so every #26-era invocation in the README keeps working unchanged.
+    # ``sample`` IS an accepted value even though no family runs it locally: it parses so the
+    # family's own refusal can explain WHY (on qwen_edit the render needs two QwenEditConfig fields
+    # that do not exist yet -- a declared gap on Modal too). An argparse "invalid choice" would tell
+    # the operator the flag is wrong when the flag is right and the feature is not built.
+    ap.add_argument("--mode", default=SUPPORTED_MODE, choices=("preprocess", "train", "sample"),
+                    help="which stage to run (default: train). qwen_edit serves preprocess and "
+                         "train; ltx serves train only; sample has no local arm on any family and "
+                         "is refused with the reason.")
+    ap.add_argument("--dataset-root", default=None,
+                    help="base for RELATIVE dataset paths (qwen_edit); defaults to the manifest's "
+                         "own parent, matching how the stage resolves control dirs")
+    ap.add_argument("--gate-on-cpu", action="store_true",
+                    help="qwen_edit: run the architecture gate on the CPU and stage the qfloat8 "
+                         "quantization block-by-block through the GPU. Trades ~38 GiB of host RAM "
+                         "for keeping the bf16 load off a shared card; the gate runs no forward "
+                         "pass, so it costs nothing else. Training still runs on the GPU.")
+    ap.add_argument("--min-free-vram-gib", type=float, default=DEFAULT_MIN_FREE_VRAM_GIB,
+                    help=f"qwen_edit: refuse before any load when torch.cuda.mem_get_info() reports "
+                         f"less than this many GiB FREE (default: {DEFAULT_MIN_FREE_VRAM_GIB:g}). "
+                         f"Free, not total -- the point is a card somebody else is already using.")
     args = ap.parse_args(argv)
     try:
         return run(
@@ -518,6 +637,10 @@ def main(argv: list[str] | None = None) -> int:
             output_root=args.output_root,
             approve=args.approve,
             dry_run_only=args.dry_run_only,
+            mode=args.mode,
+            dataset_root=args.dataset_root,
+            gate_on_cpu=args.gate_on_cpu,
+            min_free_vram_gib=args.min_free_vram_gib,
         )
     except FileNotFoundError:
         # Issue #30 finding #4: run() already decided this one -- it only re-raises a
