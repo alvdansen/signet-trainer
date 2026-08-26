@@ -360,6 +360,54 @@ def sdpa_line() -> str:
     return f"sdpa: {enabled or ['unknown']}{warn}"
 
 
+def measure_line(
+    *,
+    layout: Any,
+    peak_gib: float,
+    usable_gib: float,
+    gate_device: str,
+) -> str:
+    """The one line an operator pastes into issue #25 -- and NEVER into a config.
+
+    ``qwen_edit.max_packed_rows`` ships at 0 (ceiling disabled) because no MiB-per-row figure has
+    been measured for Qwen-Image-Edit on any card in this program. The formula that turns
+    measurements into a ceiling already exists (``conditioning/h3_geometry.max_packed_rows_for_
+    budget``) and must be used rather than hand-computed -- but it needs a MARGINAL cost, and a
+    marginal cost needs two runs and one lever. So one run cannot print a ceiling, and this line
+    does not pretend to: it reports THIS rung and states exactly what the second one needs.
+
+    ⛔ Nothing here writes ``max_packed_rows`` into a config. Setting it is the operator's call,
+    which is what the field's own description says.
+
+    ⚠ WHICH PEAK THIS IS. ``torch.cuda.max_memory_allocated()`` is reset immediately before the
+    stage call, so this is the whole stage: the weight LOAD transient included. Without
+    ``--gate-on-cpu`` that transient is the ~38 GiB bf16 arch-gate load and it can DOMINATE the
+    training steady state -- in which case both rungs report the same number, the delta is zero and
+    the ceiling is uncomputable. Two consequences, both stated rather than worked around: run both
+    rungs with the SAME flags so the transient cancels, and read the steady-state figure off the
+    ``VRAM peak ... GiB allocated`` line ``train/loop.py`` logs at EVERY checkpoint -- that one
+    fires well after the optimizer has allocated its lazily-created 8-bit state and after gradients
+    exist, which is the number the ceiling actually wants.
+    """
+    runtime_rows = layout.n_target_image + layout.n_control
+    return "\n".join([
+        f"[signet-local][measure] qwen_edit rung: control_slots={layout.control_slots} "
+        f"packed_rows={layout.total} (runtime-denominated {runtime_rows}) "
+        f"gate_device={gate_device}",
+        f"[signet-local][measure]   stage peak {peak_gib:.2f} GiB allocated (INCLUDES the load "
+        f"transient) | usable {usable_gib:.1f} GiB",
+        "[signet-local][measure]   this is ONE rung. For a ceiling, run a second at a different "
+        "qwen_edit.control_slots with the cache rebuilt to match and every other flag identical, "
+        "then:",
+        "[signet-local][measure]     mib_per_row = (peak_2 - peak_1) * 1024 / (rows_2 - rows_1)",
+        "[signet-local][measure]     max_packed_rows_for_budget(usable_gib, resident_gib, "
+        "mib_per_row)   # conditioning/h3_geometry.py -- never hand-compute it",
+        "[signet-local][measure]   resident_gib is the steady-state figure from the loop's own "
+        "per-checkpoint 'VRAM peak' line, not the stage peak above. Report the pair on issue #25; "
+        "setting qwen_edit.max_packed_rows is YOUR call and nothing here writes it.",
+    ])
+
+
 def run(
     config_path: str,
     *,
@@ -535,6 +583,9 @@ def run(
             )
             print(f"[signet-local] DONE -- {summary}")
         else:
+            # Bracketed so the peak below is THIS stage's rather than whatever was on the card
+            # before it. See measure_line() for what the number does and does not include.
+            torch.cuda.reset_peak_memory_stats()
             run_qwen_edit_train(
                 config,
                 roots=roots,
@@ -544,6 +595,14 @@ def run(
                 gate_device=gate_device,
                 quantize_stage_device=quantize_stage_device,
             )
+            from signet_trainer.conditioning.qwen_edit_geometry import qwen_edit_packed_layout
+
+            print(measure_line(
+                layout=qwen_edit_packed_layout(config.training_dims, config.qwen_edit),
+                peak_gib=torch.cuda.max_memory_allocated() / 2**30,
+                usable_gib=total_gib - GPU_HEADROOM_GIB,
+                gate_device=gate_device,
+            ))
             print(
                 f"[signet-local] DONE -- checkpoints under {paths.output_dir}. The loop logged a "
                 f"VRAM peak line at every checkpoint; the recipe for turning those into a "
