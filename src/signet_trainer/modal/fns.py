@@ -46,6 +46,20 @@ from signet_trainer.modal.app import (
 # wrappers below keep the gate, the mounts and the commit callbacks. ``run_qwen_edit_arch_gate``
 # and ``_qwen_edit_adapter_is_live`` are re-imported under their established names because
 # callers (and tests) reach them through this module.
+# The source -> output-key registry, in a Modal-free module for the same reason: the local
+# runner hands it to the same training body this file hands it to. Same name, same table.
+from signet_trainer.data.source_keys import (
+    PRECOMPUTED_SOURCE_OUTPUT_KEYS as _PRECOMPUTED_SOURCE_OUTPUT_KEYS,
+)
+
+# The manifest-side helpers, in a Modal-free module so the local runner can hand the SAME three
+# callables to the same pre-encode body. Imported back under their established names: every H3
+# call site below, and the structural tests that scan those call sites, are unchanged.
+from signet_trainer.prep.manifest import (
+    _h3_manifest_rows,
+    _h3_open_reference_image,
+    _h3_output_rel,
+)
 from signet_trainer.stages.qwen_edit import (
     QwenEditRoots,
     _qwen_edit_adapter_is_live,  # noqa: F401 — re-export
@@ -58,70 +72,6 @@ from signet_trainer.stages.qwen_edit import (
 
 # A single function-call caps at 24h on Modal (RESEARCH.md Q5 / CLAUDE.md "Timeouts").
 TWENTY_FOUR_HOURS = 24 * 60 * 60
-
-# IC-LoRA 3-source dataset map (07-09 / Pitfall 3): the canonical precomputed source dir-name ->
-# PrecomputedDataset output-key mapping the ICLoraStrategy consumes. Keyed to the dir names the
-# strategy declares via ``get_data_sources()`` (["latents", "conditions", "reference_latents"]); the
-# output keys are exactly the batch keys ``ICLoraStrategy.prepare_training_inputs`` reads
-# (latent_conditions / text_conditions / ref_latent_conditions). Mirrors the map documented in
-# data/precomputed.py (the third ``reference_latents`` source pairs by rel path with NO code change).
-_PRECOMPUTED_SOURCE_OUTPUT_KEYS: dict[str, str] = {
-    "latents": "latent_conditions",
-    "conditions": "text_conditions",
-    "reference_latents": "ref_latent_conditions",
-    # Inpaint (Phase 9, GATE-SPEC rev 2): the signet-native mask-encode source (data/mask_encode.py).
-    # The dir name "video_masks" deliberately contains NO "latent" substring, so PrecomputedDataset's
-    # ``"latent" in dir_name`` branch never fires — the bare float32 [F_lat, H_lat, W_lat] {0,1}
-    # mask tensors pass through UN-normalized (they are not VAE latents; tests/test_mask_encode.py
-    # carries the regression proof). The output key mirrors the reference_latents ->
-    # ref_latent_conditions pattern and is the primary key conditioning/inpaint.py::_MASK_BATCH_KEYS
-    # reads.
-    "video_masks": "video_mask_conditions",
-    # Audio-to-video (Phase 9, GATE-SPEC rev 2 item 4): the frozen driving-audio latents the upstream
-    # ``process_dataset`` emits under ``audio_latents/`` when ``with_audio=True``. Registered as an
-    # extra multi-source exactly like ``reference_latents`` / ``video_masks`` (paired by rel path).
-    # ``audio_latents`` CONTAINS the "latent" substring but is deliberately NOT in
-    # PrecomputedDataset's ``_VIDEO_LATENT_SOURCE_DIRS`` allowlist, so its AUDIO-VAE latents are NOT
-    # normalized through the video ``_normalize_video_latents`` einops path (the a2v loader trap the
-    # allowlist fixes). The output key mirrors the reference_latents -> ref_latent_conditions pattern
-    # and is the key ``conditioning/a2v.py::_AUDIO_BATCH_KEYS`` reads.
-    "audio_latents": "audio_latent_conditions",
-    # ── MiniMax-H3 Ref2VA (Phase 10, H3-03) — the four ``h3_``-prefixed sources ``h3_preprocess``
-    # writes (dir names committed as convention by plan 10-04, produced by prep/h3_encode.py).
-    # The ``h3_`` prefix is the whole point: the five LTX entries above stay byte-identical, and an
-    # H3 cache can never be paired into an LTX run (nor the reverse) by a dir-name collision.
-    # Exactly two of them — h3_latents + h3_reference_latents — are in PrecomputedDataset's
-    # ``_VIDEO_LATENT_SOURCE_DIRS`` allowlist, because only those two carry the
-    # ``{"latents": [C=24, F, H, W], "num_frames", "height", "width"}`` video-VAE payload. The other
-    # two deliberately are not: ``h3_conditions`` holds Qwen3-VL TEXT embeddings with no "latents"
-    # key, and ``h3_audio_latents`` is the substring trap again (it CONTAINS "latent" but carries
-    # AUDIO-VAE latents). The output keys mirror the reference_latents -> ref_latent_conditions
-    # pattern, ``h3_``-prefixed for the same non-collision reason.
-    "h3_latents": "h3_latent_conditions",
-    "h3_conditions": "h3_text_conditions",
-    "h3_reference_latents": "h3_ref_latent_conditions",
-    "h3_audio_latents": "h3_audio_latent_conditions",
-    # ── Qwen-Image-Edit-2511 (Phase 11, family #3) — the three ``qwen_edit_``-prefixed sources
-    # ``qwen_edit_preprocess`` writes. Dir names are IMPORTED-BY-CONVENTION from the two modules that
-    # already declare them and agree at import time (``conditioning/qwen_edit.QWEN_EDIT_DATA_SOURCES``
-    # for the reader, ``prep/qwen_edit_encode.QWEN_EDIT_*_DIR`` for the writer); the output keys are
-    # exactly ``conditioning/qwen_edit.QWEN_EDIT_{TARGET,TEXT,CONTROL}_BATCH_KEYS[0]``, which is what
-    # ``QwenEditStrategy`` looks up FIRST. They are restated here as literals for the same reason the
-    # H3 four are: this dict is read by ``tests/test_h3_preprocess_wiring.py`` via AST WITHOUT
-    # importing the module, so a computed comprehension would make it unreadable to the guard.
-    #
-    # ⚠ NONE of the three is in ``data/precomputed.py``'s ``_VIDEO_LATENT_SOURCE_DIRS`` allowlist, and
-    # that is not an oversight — ``prep/qwen_edit_encode.qwen_edit_allowlist_gap()`` is the named
-    # symbol that documents it. Two of them (``qwen_edit_latents`` / ``qwen_edit_control_latents``)
-    # DO carry the ``{"latents": [C, F=1, H, W], num_frames, height, width}`` payload the allowlist
-    # is for, so allowlisting them would be correct; it is also currently INERT, because the only
-    # thing ``_normalize_video_latents`` does is convert LEGACY patchified ``[seq_len, C]`` caches
-    # and this writer never produces one. ``qwen_edit_conditions`` carries Qwen2.5-VL text embeddings
-    # with no ``"latents"`` key and must NEVER be allowlisted — the ``h3_conditions`` trap exactly.
-    "qwen_edit_latents": "qwen_edit_latent_conditions",
-    "qwen_edit_conditions": "qwen_edit_text_conditions",
-    "qwen_edit_control_latents": "qwen_edit_control_latent_conditions",
-}
 
 # Tier-2 baseline (D-7-LADDER / D-7-BASELINE): the OFFICIAL Lightricks IC-LoRA run through the ported
 # distilled two-stage ICLoraPipeline to validate the ported inference SURFACE against a KNOWN-good
@@ -3703,58 +3653,6 @@ def run_h3_arch_gate(
 # --------------------------------------------------------------------------------------------------
 
 
-def _h3_manifest_rows(metadata_path: str, *, require_captions: bool = False) -> list[dict]:
-    """Read the JSONL manifest (``data/dataset_file.py``'s writer shape) into a list of dict rows.
-
-    ``require_captions`` gates the empty-caption refusal below. It defaults to ``False`` because
-    this helper is shared by three call sites with different caption contracts: ``h3_sample``
-    renders from a manifest that never carries captions at all, and ``qwen_edit_preprocess``
-    deliberately tolerates empty captions (``row.get``). Only ``h3_preprocess`` — which actually
-    feeds captions through the text encoder — passes ``True``.
-    """
-    import json  # noqa: PLC0415
-    from pathlib import Path  # noqa: PLC0415
-
-    path = Path(metadata_path)
-    rows: list[dict] = []
-    with path.open("r", encoding="utf-8") as handle:
-        for line in handle:
-            stripped = line.strip()
-            if stripped:
-                row = json.loads(stripped)
-                index = len(rows)
-                if require_captions and not str(row.get("caption", "")).strip():
-                    raise ValueError(
-                        f"[h3_preprocess] manifest row {index} ({row.get('media_path')!r}) has an "
-                        "empty caption. H3 presents references as <Picture i> and then the prompt "
-                        "VERBATIM, so an empty caption conditions on nothing AND tokenizes to zero "
-                        "text rows, which the encoder cannot reshape. Refusing before PHASE A rather "
-                        "than failing inside it."
-                    )
-                rows.append(row)
-    if not rows:
-        raise RuntimeError(
-            f"[h3_preprocess] the manifest {metadata_path} is empty — refusing to report a "
-            "successful pre-encode over zero samples."
-        )
-    return rows
-
-
-def _h3_output_rel(media_path: str) -> Any:
-    """Manifest media path -> the rel path naming this sample's four cached outputs.
-
-    Mirrors ``data/mask_encode.py::_output_relative`` verbatim: signet manifests carry ``media_path``
-    RELATIVE to the manifest's parent, and ``PrecomputedDataset`` pairs the four H3 sources by that
-    same relative path. A divergence here does not raise — the sample is simply absent from the
-    index, which is exactly why this is one shared helper rather than four call sites.
-    """
-    from pathlib import Path  # noqa: PLC0415
-
-    path = Path(media_path)
-    rel = Path(*path.parts[1:]) if path.is_absolute() else path
-    return rel.with_suffix(".pt")
-
-
 def _h3_decode_rgb_frames(path: Any, max_frames: int) -> list:
     """Decode up to ``max_frames`` RGB frames (av -> cv2 -> imageio), function-local backends.
 
@@ -3859,14 +3757,6 @@ def _h3_read_audio_waveform(path: Any, sampling_rate: int) -> Any:
         return None
     waveform = torch.from_numpy(np.concatenate(chunks, axis=-1))  # [channels, samples]
     return waveform.unsqueeze(0)  # [1, channels, samples]
-
-
-def _h3_open_reference_image(path: Any) -> Any:
-    """Open one reference image as RGB. The D-10-CROP crops are applied to the SOURCE files."""
-    from PIL import Image as PILImage  # noqa: PLC0415
-
-    with PILImage.open(path) as handle:
-        return handle.convert("RGB")
 
 
 def _h3_reference_entry(entry: Any, index: int, kind: str | None, where: str) -> dict:

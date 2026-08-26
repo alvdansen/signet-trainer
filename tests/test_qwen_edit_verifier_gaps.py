@@ -151,15 +151,18 @@ def test_every_symbol_the_modal_qwen_arms_import_actually_resolves() -> None:
     # the readiness table is only readable where the SDK is installed. Rather than skip the whole
     # test on the SDK-free interpreter — which is the one the dry-run contract targets — the table
     # is read from the AST, which needs nothing but the file. Same data, no import.
-    entrypoint_src = (REPO_ROOT / "src/signet_trainer/modal/entrypoint.py").read_text(
+    # The table moved to ``stages/qwen_edit_gaps.py`` when the local runner needed to read it too
+    # (``modal/entrypoint.py`` imports the Modal SDK, so nothing outside ``modal/`` could).
+    # ``entrypoint.py`` imports it back under its own name; only the file this scan reads changed.
+    entrypoint_src = (REPO_ROOT / "src/signet_trainer/stages/qwen_edit_gaps.py").read_text(
         encoding="utf-8"
     )
     declared_gaps: set[str] = set()
     for node in ast.walk(ast.parse(entrypoint_src)):
-        if isinstance(node, ast.AnnAssign) and getattr(node.target, "id", "") == "_QWEN_EDIT_STAGE_MODULES":
+        if isinstance(node, ast.AnnAssign) and getattr(node.target, "id", "") == "QWEN_EDIT_STAGE_MODULES":
             for value in ast.literal_eval(node.value).values():  # type: ignore[arg-type]
                 declared_gaps.update(value)
-    assert declared_gaps, "could not read _QWEN_EDIT_STAGE_MODULES out of modal/entrypoint.py"
+    assert declared_gaps, "could not read QWEN_EDIT_STAGE_MODULES out of stages/qwen_edit_gaps.py"
 
     imports = _cross_slice_imports()
     assert imports, "no qwen imports found in the Modal layer — the AST scan is broken, not clean"

@@ -955,6 +955,7 @@ def test_no_module_scope_backend_import_in_the_raw_source() -> None:
 # ==================================================================================================
 
 _FNS = REPO / "src" / "signet_trainer" / "modal" / "fns.py"
+_REGISTRY = REPO / "src" / "signet_trainer" / "data" / "source_keys.py"
 
 
 def _fns_code() -> str:
@@ -1442,13 +1443,18 @@ def _precomputed_source_output_keys() -> dict:
     """Parse ``_PRECOMPUTED_SOURCE_OUTPUT_KEYS`` out of ``modal/fns.py`` WITHOUT importing it."""
     import ast
 
-    tree = ast.parse(_FNS.read_text(encoding="utf-8"))
+    # The registry moved to ``data/source_keys.py`` when the local qwen_edit runner had to hand the
+    # SAME table to the SAME training body off Modal (``modal/fns.py`` needs the Modal SDK to
+    # import). ``fns.py`` imports it back under its own name, so every call site is unchanged; only
+    # the file this scan reads is.
+    source = _REGISTRY.read_text(encoding="utf-8")
+    tree = ast.parse(source)
     for node in tree.body:
         targets = getattr(node, "target", None)
         name = getattr(targets, "id", None) if targets is not None else None
-        if name == "_PRECOMPUTED_SOURCE_OUTPUT_KEYS":
+        if name == "PRECOMPUTED_SOURCE_OUTPUT_KEYS":
             return ast.literal_eval(node.value)  # type: ignore[attr-defined]
-    raise AssertionError("_PRECOMPUTED_SOURCE_OUTPUT_KEYS not found in modal/fns.py")
+    raise AssertionError("PRECOMPUTED_SOURCE_OUTPUT_KEYS not found in data/source_keys.py")
 
 
 def test_the_h3_forward_is_never_wrapped_in_autocast() -> None:

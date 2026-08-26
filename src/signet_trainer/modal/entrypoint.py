@@ -47,6 +47,7 @@ from signet_trainer.modal.session_cap import append_spend, read_ledger, session_
 from signet_trainer.stages.qwen_edit_gaps import (
     _QWEN_EDIT_BAND_FIELD,
     _QWEN_EDIT_INPUTS_FIELD,
+    QWEN_EDIT_STAGE_MODULES as _QWEN_EDIT_STAGE_MODULES,
     _qwen_edit_config_gaps,
     _qwen_edit_render_request,
     qwen_edit_encode_params,
@@ -374,51 +375,6 @@ def _h3_encode_params(cfg: object) -> dict[str, object] | None:
     }
 
 
-#: The signet-side modules each ``qwen_edit`` stage imports Modal-side, checked LOCALLY before the
-#: dispatch so a gap costs $0 instead of a container boot. Mirrors ``modal/fns._qwen_edit_require_
-#: backend``, which re-checks the SAME names in-container for the reason ``modal/app.py``'s
-#: ``download_image`` INVARIANT banner states in one sentence: a passing local gate proves nothing
-#: about the container's site-packages. The two are cheap and independent, and neither replaces the
-#: other.
-_QWEN_EDIT_STAGE_MODULES: dict[str, tuple[str, ...]] = {
-    "preprocess": (
-        "signet_trainer.models.qwen_edit_loader",
-        "signet_trainer.prep.qwen_edit_encode",
-    ),
-    "train": (
-        "signet_trainer.models.qwen_edit_loader",
-        "signet_trainer.train.qwen_edit_step",
-        "signet_trainer.train.family_hooks",
-        # The 2x2 pack. The cache stores ``[C, F, H, W]`` latents and ``QwenEditStrategy`` REFUSES a
-        # latent-form payload when ``pack_fn`` is None — deliberately, rather than transcribing the
-        # pack a second time. Named here so the gap is a pre-dispatch abort, not a strategy raise
-        # after the transformer is resident.
-        "signet_trainer.conditioning.qwen_edit_packing",
-        # The text-payload VERSION and ``assert_qwen_edit_dropout_ready``. The train stage reads the
-        # first on every run (the dataset banner) and calls the second whenever
-        # ``caption_dropout_rate > 0`` — it is the only thing on the train path that opens a text
-        # payload, and therefore the only thing that can catch a pre-dropout (version 1) cache
-        # before the ~40.9 GiB load rather than at whichever step the first draw happens to fire.
-        "signet_trainer.prep.qwen_edit_encode",
-    ),
-    "sample": (
-        "signet_trainer.inference.qwen_edit_layout",
-        "signet_trainer.models.qwen_edit_loader",
-        # LANDED (e132b30). Still named here, because the readiness list is a contract about what
-        # this stage IMPORTS, not a to-do list — it is what turns a future deletion or rename into
-        # a $0 abort instead of a ModuleNotFoundError inside a metered container. The render
-        # assembles a ``QwenImageEditPlusPipeline`` whose scheduler carries the §8 STATIC
-        # reparameterisation
-        # value, and that construction lives OUTSIDE ``inference/`` because
-        # ``tests/test_no_wan_params.py``'s ``_WAN_TOKENS`` bans the bare token from every ``*.py``
-        # under that directory — a guard written for LTX paths whose directory-wide scope now also
-        # covers a family where that setting is mandatory at a different value. Narrowing the guard
-        # is a RULING on a shipped money-safe check; putting the builder in ``models/`` is the
-        # reversible side of it and costs nothing. Until the module lands, a ``--mode sample``
-        # dispatch on this family aborts HERE, at $0, instead of after a 40.9 GiB load.
-        "signet_trainer.models.qwen_edit_pipeline",
-    ),
-}
 
 
 def _qwen_edit_stage_readiness(mode: str) -> None:
