@@ -27,7 +27,11 @@ from pathlib import Path
 import pytest
 
 _REPO = Path(__file__).resolve().parents[1]
-_FNS = _REPO / "src" / "signet_trainer" / "modal" / "fns.py"
+#: The stage BODY. It used to be inlined in ``modal/fns.py::qwen_edit_sample``; PR-A moved it to a
+#: Modal-free package so a local run drives the identical order of operations, leaving ``fns.py``
+#: with a thin gated wrapper. Every assertion below is unchanged — only the file they read is.
+_STAGE_SOURCE = _REPO / "src" / "signet_trainer" / "stages" / "qwen_edit.py"
+_STAGE_SAMPLE_FN = "run_qwen_edit_sample"
 _LOADER = _REPO / "src" / "signet_trainer" / "models" / "qwen_edit_loader.py"
 
 
@@ -157,11 +161,13 @@ def test_the_quantize_banner_actually_prints_on_a_blockless_component(capsys) ->
 
 
 def _qwen_edit_sample_fn() -> ast.FunctionDef:
-    tree = ast.parse(_FNS.read_text(encoding="utf-8"))
+    tree = ast.parse(_STAGE_SOURCE.read_text(encoding="utf-8"))
     fns = [
-        n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "qwen_edit_sample"
+        n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == _STAGE_SAMPLE_FN
     ]
-    assert len(fns) == 1, f"expected exactly one qwen_edit_sample in fns.py, found {len(fns)}"
+    assert len(fns) == 1, (
+        f"expected exactly one {_STAGE_SAMPLE_FN} in {_STAGE_SOURCE.name}, found {len(fns)}"
+    )
     return fns[0]
 
 

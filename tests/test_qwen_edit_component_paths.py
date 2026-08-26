@@ -36,7 +36,12 @@ import pytest
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _LOADER = _REPO_ROOT / "src" / "signet_trainer" / "models" / "qwen_edit_loader.py"
-_FNS = _REPO_ROOT / "src" / "signet_trainer" / "modal" / "fns.py"
+#: The stage BODIES. They used to be inlined in ``modal/fns.py``'s three ``@app.function``s; PR-A
+#: moved them to a Modal-free package so a local run drives the identical order of operations,
+#: leaving ``fns.py`` with three thin gated wrappers. Every assertion below is unchanged except the
+#: one that names ``WEIGHTS_DIR``: that mount constant is now the ``roots.weights`` PARAMETER, which
+#: is the whole point of the move and one of its enumerated substitutions.
+_STAGE_SOURCE = _REPO_ROOT / "src" / "signet_trainer" / "stages" / "qwen_edit.py"
 
 #: The real Qwen-Image-Edit-2511 diffusers snapshot layout, read off the weights Volume after
 #: ``download_qwen_edit_weights`` ran (31 files, 4m21s). This is EVIDENCE, not a convention — the
@@ -203,9 +208,9 @@ def test_preprocess_loads_the_processor_from_the_pipeline_root_processor_subfold
     ``<root>/text_encoder`` are each a real directory that a reader could believe is right, and
     both were tried on live hardware before this landed.
     """
-    src = _FNS.read_text(encoding="utf-8")
+    src = _STAGE_SOURCE.read_text(encoding="utf-8")
     assert re.search(
-        r'_qwen_edit_load_processor\(\s*str\(\s*WEIGHTS_DIR\s*/\s*pipeline_root_id\s*/\s*"processor"\s*\)',
+        r'_qwen_edit_load_processor\(\s*str\(\s*roots\.weights\s*/\s*pipeline_root_id\s*/\s*"processor"\s*\)',
         src,
     ), (
         "qwen_edit_preprocess must load the processor from WEIGHTS_DIR / pipeline_root_id / "
@@ -216,7 +221,7 @@ def test_preprocess_loads_the_processor_from_the_pipeline_root_processor_subfold
 
 def test_preprocess_refuses_without_a_pipeline_root() -> None:
     """A missing ``pipeline_root_id`` is refused with the remedy in the message, not a TypeError."""
-    src = _FNS.read_text(encoding="utf-8")
+    src = _STAGE_SOURCE.read_text(encoding="utf-8")
     assert "pipeline_root_id is unset" in src, (
         "qwen_edit_preprocess must refuse an unset pipeline_root_id explicitly — otherwise the "
         "path composition fails with an unattributed TypeError inside a metered container"
@@ -298,13 +303,20 @@ def test_no_call_site_subscripts_an_undocumented_census_key() -> None:
     stage that cannot be executed without ~40.9 GiB of weights. The cheapest thing that can see it
     is the text.
     """
-    source = _FNS.read_text(encoding="utf-8")
+    # ⚠ PRE-EXISTING, and unchanged by the move: this regex matches ZERO call sites today and did so
+    # in ``modal/fns.py`` before the extraction too (both stages bind the census to a name first and
+    # subscript THAT). It is a tripwire for the DIRECT-subscript shape that caused the original
+    # defect, not a census of the current call sites — re-pointed here so it watches the file the
+    # calls actually live in, rather than a file that no longer contains any. Making it non-vacuous
+    # means widening it to the bound-name form, which is a repo issue of its own, not PR-A's.
+    source = _STAGE_SOURCE.read_text(encoding="utf-8")
     subscripts = re.findall(
         r"assert_qwen_edit_text_encoder_vision\([^)]*\)\s*\[\s*[\"']([^\"']+)[\"']\s*\]", source
     )
     bad = sorted({key for key in subscripts if key not in CENSUS_KEYS})
     assert not bad, (
-        f"modal/fns.py subscripts assert_qwen_edit_text_encoder_vision(...) with {bad}, which the "
+        f"the qwen_edit stage bodies subscript assert_qwen_edit_text_encoder_vision(...) with "
+        f"{bad}, which the "
         f"census never returns (it has {sorted(CENSUS_KEYS)}). This raises KeyError only on real "
         f"weights, after the arch gate and a ~40.9 GiB load."
     )
