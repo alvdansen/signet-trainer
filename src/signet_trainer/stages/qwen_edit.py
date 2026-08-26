@@ -27,6 +27,18 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+# The shared helpers these bodies call, imported from their Modal-free homes under the names
+# the bodies already used. ``modal/fns.py`` imports the same objects for the H3 stages, so
+# there is ONE definition of each and no parameter threading between the two callers.
+from signet_trainer.data.source_keys import (
+    PRECOMPUTED_SOURCE_OUTPUT_KEYS as _PRECOMPUTED_SOURCE_OUTPUT_KEYS,
+)
+from signet_trainer.prep.manifest import (
+    _h3_manifest_rows,
+    _h3_open_reference_image,
+    _h3_output_rel,
+)
+
 if TYPE_CHECKING:  # pragma: no cover — annotations only; PEP 563 keeps them strings at runtime
     from collections.abc import Callable, Mapping
 
@@ -382,6 +394,18 @@ def _qwen_edit_text_cache_hit(output_root: Any, rel: Any, cache_key: str) -> boo
 
 
 
+def _qwen_edit_output_rel(media_path: str) -> Any:
+    """Manifest media path -> the rel path naming this sample's three cached outputs.
+
+    Delegates to ``_h3_output_rel``: signet manifests carry ``media_path`` RELATIVE to the manifest's
+    parent (``data/dataset_file.py``'s writer shape) and ``PrecomputedDataset`` pairs sources by that
+    same relative path, so the derivation is family-AGNOSTIC and re-implementing it per family is how
+    the two drift. The divergence does not raise — a mismatched rel simply drops the sample from the
+    index — which is exactly why it is one shared helper.
+    """
+    return _h3_output_rel(media_path)
+
+
 def _qwen_edit_adapter_is_live(model: Any) -> tuple[int, int]:
     """Count the adapter's ``lora_B`` tensors and how many are NON-ZERO. The cheap render floor.
 
@@ -445,9 +469,6 @@ def run_qwen_edit_preprocess(
     vae_id: str,
     text_encoder_id: str,
     pipeline_root_id: str | None,
-    manifest_rows: Callable[..., list[dict]],
-    open_image: Callable[[Any], Any],
-    qwen_output_rel: Callable[[str], Any],
     commit: Callable[[], None] = _noop,
     gate_device: str = "cuda",
 ) -> str:
@@ -496,10 +517,9 @@ def run_qwen_edit_preprocess(
     Adapters trained under the two are not numerically interchangeable on non-square controls.
     ⚙ OFF-MODAL SEAM. ``roots`` replaces the three Volume mount constants; ``commit`` is
     ``dataset_vol.commit`` on Modal and a no-op locally (off Modal a written file IS the durable
-    artifact — there is no publish step to skip). ``manifest_rows`` / ``open_image`` /
-    ``qwen_output_rel`` are ``modal/fns.py``'s ``_h3_manifest_rows`` / ``_h3_open_reference_image`` /
-    ``_qwen_edit_output_rel``, threaded rather than imported because two H3 structural tests require
-    those to stay REAL definitions in ``fns.py``. ``gate_device`` is ``"cuda"`` on Modal; ``"cpu"``
+    artifact — there is no publish step to skip). The manifest helpers are IMPORTED, from
+    ``prep/manifest.py``, not threaded: one definition, both callers. ``gate_device`` is
+    ``"cuda"`` on Modal; ``"cpu"``
     keeps the gate's ~38.1 GiB bf16 load off a shared card, and costs nothing else because the gate
     runs no forward pass.
     """
@@ -550,7 +570,7 @@ def run_qwen_edit_preprocess(
     )
     print(f"[qwen_edit_preprocess] arch gate passed -> {gate_line}")
 
-    rows = manifest_rows(metadata_path)
+    rows = _h3_manifest_rows(metadata_path)
     data_root = Path(metadata_path).parent
     output_root = Path(output_dir)
     # The geometry this stage actually PRODUCES, reported straight out of the Modal log so the cache
@@ -653,7 +673,7 @@ def run_qwen_edit_preprocess(
                 "index": index,
                 "media_path": media_path,
                 "stem": stem,
-                "rel": qwen_output_rel(media_path),
+                "rel": _qwen_edit_output_rel(media_path),
                 "slots": slots,
                 "caption": str(row.get("caption", "")),
             }
@@ -664,7 +684,7 @@ def run_qwen_edit_preprocess(
         # The VL channel: every slot's image at ``condition_area_px``, prepared FROM THE SOURCE.
         condition_images = [
             prepare_qwen_edit_image(
-                open_image(slot.path)
+                _h3_open_reference_image(slot.path)
                 if not slot.blank
                 else _qwen_edit_blank_source(slot.fill or blank_slot_fill, condition_area_px),
                 condition_area_px,
@@ -722,7 +742,7 @@ def run_qwen_edit_preprocess(
 
     for plan in plans:
         target_prepared = prepare_qwen_edit_image(
-            open_image(data_root / plan["media_path"]), target_area_px
+            _h3_open_reference_image(data_root / plan["media_path"]), target_area_px
         )
         target_payload = encode_qwen_edit_target_latents(
             vae, target_prepared, latents_mean, latents_std, stem=plan["stem"]
@@ -730,7 +750,7 @@ def run_qwen_edit_preprocess(
         # The VAE channel: the SAME slot files, prepared again FROM THE SOURCE at the OTHER budget.
         control_prepared = [
             prepare_qwen_edit_image(
-                open_image(slot.path)
+                _h3_open_reference_image(slot.path)
                 if not slot.blank
                 else _qwen_edit_blank_source(slot.fill or blank_slot_fill, control_area_px),
                 control_area_px,
@@ -773,7 +793,6 @@ def run_qwen_edit_train(
     config: Any,
     *,
     roots: QwenEditRoots,
-    source_output_keys: Mapping[str, str],
     checkpoints_vol: Any = None,
     commit: Callable[[], None] = _noop,
     gate_device: str = "cuda",
@@ -828,9 +847,8 @@ def run_qwen_edit_train(
     ⚙ OFF-MODAL SEAM. ``config`` arrives ALREADY LOADED: ``load_config_from_text`` and the
     ``model.family`` assert stay in the Modal wrapper, because "the recipe crossed by value and is
     re-validated in-container" is a property of the Modal boundary and not of this body. ``roots``
-    replaces the mount constants, ``source_output_keys`` is ``fns._PRECOMPUTED_SOURCE_OUTPUT_KEYS``
-    (threaded, not imported — an H3 test AST-requires the real dict literal in ``fns.py``),
-    ``checkpoints_vol`` goes straight to ``train_loop`` and is ``None`` off Modal (``train/loop.py``'s
+    replaces the mount constants, the source -> output-key registry is imported from
+    ``data/source_keys.py`` rather than threaded, ``checkpoints_vol`` goes straight to ``train_loop`` and is ``None`` off Modal (``train/loop.py``'s
     documented off-Modal case), and ``commit`` is ``checkpoints_vol.commit``. ``gate_device`` moves
     ONLY the arch gate's load; ``QwenEditStrategy`` keeps ``device`` so ``--gate-on-cpu`` can never
     train on the host. ``quantize_stage_device`` is None on Modal, which makes the
@@ -891,7 +909,7 @@ def run_qwen_edit_train(
     # dir -> output-key map stays single-sourced with ``_PRECOMPUTED_SOURCE_OUTPUT_KEYS``. The names
     # come from the module-level tuple rather than from a constructed strategy: constructing one just
     # to read a constant would make the source list depend on the constructor's own defaults.
-    data_sources = {name: source_output_keys[name] for name in QWEN_EDIT_DATA_SOURCES}
+    data_sources = {name: _PRECOMPUTED_SOURCE_OUTPUT_KEYS[name] for name in QWEN_EDIT_DATA_SOURCES}
     dataset = PrecomputedDataset(
         config.data.preprocessed_data_root,
         data_sources=data_sources,

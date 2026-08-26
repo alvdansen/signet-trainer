@@ -479,6 +479,10 @@ def test_video_masks_unpaired_sample_drops_out(tmp_path: Path) -> None:
 # ----------------------------------------------------------------------------------------------
 
 _FNS = Path(__file__).resolve().parents[1] / "src" / "signet_trainer" / "modal" / "fns.py"
+#: The source -> output-key registry moved out of ``modal/fns.py`` so the extracted stage
+#: bodies (and later a local runner) could reach it without the Modal SDK; ``fns.py`` imports
+#: it back under its own name. Only the file the registry scan below reads changed.
+_REGISTRY = Path(__file__).resolve().parents[1] / "src" / "signet_trainer" / "data" / "source_keys.py"
 
 
 def _strip_comments_and_docstrings(src: str) -> str:
@@ -520,7 +524,7 @@ def test_fns_preprocess_mask_arm_wiring() -> None:
 
 def test_fns_registers_video_masks_source_output_key() -> None:
     """_PRECOMPUTED_SOURCE_OUTPUT_KEYS maps video_masks -> video_mask_conditions (inpaint contract)."""
-    code = _strip_comments_and_docstrings(_FNS.read_text(encoding="utf-8"))
+    code = _strip_comments_and_docstrings(_REGISTRY.read_text(encoding="utf-8"))
     assert re.search(r'["\']video_masks["\']\s*:\s*["\']video_mask_conditions["\']', code), (
         "_PRECOMPUTED_SOURCE_OUTPUT_KEYS must register 'video_masks': 'video_mask_conditions'"
     )

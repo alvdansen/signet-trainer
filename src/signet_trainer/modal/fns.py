@@ -6210,18 +6210,6 @@ def h3_sample(config_yaml: str) -> None:
 # --------------------------------------------------------------------------------------------------
 
 
-def _qwen_edit_output_rel(media_path: str) -> Any:
-    """Manifest media path -> the rel path naming this sample's three cached outputs.
-
-    Delegates to ``_h3_output_rel``: signet manifests carry ``media_path`` RELATIVE to the manifest's
-    parent (``data/dataset_file.py``'s writer shape) and ``PrecomputedDataset`` pairs sources by that
-    same relative path, so the derivation is family-AGNOSTIC and re-implementing it per family is how
-    the two drift. The divergence does not raise — a mismatched rel simply drops the sample from the
-    index — which is exactly why it is one shared helper.
-    """
-    return _h3_output_rel(media_path)
-
-
 @app.function(
     # The Qwen family image (Phase 11): diffusers at QWEN_DIFFUSERS_SHA + transformers at
     # QWEN_TRANSFORMERS_VERSION + optimum-quanto, NOT the LTX ltx-core stack and NOT h3's diffusers
@@ -6276,9 +6264,9 @@ def qwen_edit_preprocess(
     function re-declares all seventeen as KEYWORD-ONLY and required, and
     ``tests/test_qwen_edit_stage_extraction.py`` pins the two lists equal.
 
-    ``_h3_manifest_rows`` / ``_h3_open_reference_image`` / ``_qwen_edit_output_rel`` are passed IN
-    rather than imported by the stage: two H3 structural tests AST-require them as real definitions
-    in this file, so threading them is what keeps the move a move.
+    The manifest helpers are NOT threaded in: they live in ``prep/manifest.py``, a Modal-free
+    module, and the stage imports them directly under their own names. That is what makes the moved
+    body byte-identical to the one this function used to inline.
     """
     _qwen_edit_require_backend(
         "signet_trainer.models.qwen_edit_loader",
@@ -6304,9 +6292,6 @@ def qwen_edit_preprocess(
         vae_id=vae_id,
         text_encoder_id=text_encoder_id,
         pipeline_root_id=pipeline_root_id,
-        manifest_rows=_h3_manifest_rows,
-        open_image=_h3_open_reference_image,
-        qwen_output_rel=_qwen_edit_output_rel,
         commit=dataset_vol.commit,
     )
 
@@ -6355,8 +6340,8 @@ def qwen_edit_train(config_yaml: str) -> None:
     takes an ALREADY-LOADED one. The ``model.family`` assert stays with the load for the same
     reason: it guards the text that just crossed.
 
-    ``_PRECOMPUTED_SOURCE_OUTPUT_KEYS`` is passed IN rather than imported by the stage —
-    ``tests/test_h3_preprocess_wiring.py`` AST-requires the real dict literal in this file.
+    ``_PRECOMPUTED_SOURCE_OUTPUT_KEYS`` is not threaded in either: it lives in
+    ``data/source_keys.py`` and both this file and the stage import it from there.
     """
     _qwen_edit_require_backend(
         "signet_trainer.models.qwen_edit_loader",
@@ -6382,7 +6367,6 @@ def qwen_edit_train(config_yaml: str) -> None:
     run_qwen_edit_train(
         config,
         roots=QwenEditRoots(WEIGHTS_DIR, DATASET_DIR, CHECKPOINTS_DIR),
-        source_output_keys=_PRECOMPUTED_SOURCE_OUTPUT_KEYS,
         checkpoints_vol=checkpoints_vol,
         commit=checkpoints_vol.commit,
     )

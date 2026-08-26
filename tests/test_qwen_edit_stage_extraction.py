@@ -69,14 +69,14 @@ _MOUNTS = {
     "CHECKPOINTS_DIR": "checkpoints",
 }
 
-#: Module-level names that STAY in ``fns.py`` (two H3 structural tests AST-require real nodes there)
-#: and are threaded into the stage as parameters instead.
-_THREADED = {
-    "_h3_manifest_rows": "manifest_rows",
-    "_h3_open_reference_image": "open_image",
-    "_qwen_edit_output_rel": "qwen_output_rel",
-    "_PRECOMPUTED_SOURCE_OUTPUT_KEYS": "source_output_keys",
-}
+#: Deliberately EMPTY. The helpers these bodies share with the H3 stages -- ``_h3_manifest_rows``,
+#: ``_h3_open_reference_image``, ``_h3_output_rel`` and the source -> output-key registry -- moved to
+#: Modal-free modules (``prep/manifest.py``, ``data/source_keys.py``) in the same PR, so the stage
+#: IMPORTS them under the names the bodies already used and ``modal/fns.py`` imports the same
+#: objects for its own call sites. One definition, two callers, no renaming: those statements are
+#: byte-identical to the base revision and need no entry here. Kept as an explicit empty table
+#: rather than deleted, because "no name substitutions" is a claim the parity test should state.
+_THREADED: dict[str, str] = {}
 
 #: ``<vol>.commit()`` / ``<vol>.reload()`` became caller-supplied callbacks. On Modal the wrapper
 #: passes the Volume's own bound method, so the CALL is the same call at the same point.
@@ -386,14 +386,14 @@ def test_the_preprocess_stage_keeps_every_parameter_required_and_keyword_only() 
         p for p in signature.parameters.values() if p.kind is not p.KEYWORD_ONLY
     ], "every stage parameter is keyword-only, so a positional threading mistake cannot compile"
 
-    seam = {"roots", "manifest_rows", "open_image", "qwen_output_rel", "commit", "gate_device"}
+    seam = {"roots", "commit", "gate_device"}
     assert set(signature.parameters) == set(modal_params) | seam, (
         "the stage's parameter set must be the Modal function's plus exactly the seam parameters; "
         f"extra={set(signature.parameters) - set(modal_params) - seam}, "
         f"missing={set(modal_params) | seam - set(signature.parameters)}"
     )
 
-    required = {"roots", "manifest_rows", "open_image", "qwen_output_rel", *modal_params}
+    required = {"roots", *modal_params}
     defaulted = {n for n, p in signature.parameters.items() if p.default is not p.empty}
     assert defaulted == {"commit", "gate_device"}, (
         f"only the two seam parameters that have a Modal-equivalent default may carry one; "
@@ -416,6 +416,13 @@ def test_the_defaults_make_the_modal_call_the_call_it_always_was() -> None:
         run_qwen_edit_train,
     )
 
+    train_names = set(inspect.signature(run_qwen_edit_train).parameters)
+    assert train_names == {
+        "config", "roots", "checkpoints_vol", "commit", "gate_device", "quantize_stage_device"
+    }, (
+        f"run_qwen_edit_train's seam drifted: {sorted(train_names)}. The shared helpers are "
+        f"IMPORTED by the stage, not threaded through its signature."
+    )
     train = inspect.signature(run_qwen_edit_train).parameters
     assert train["quantize_stage_device"].default is None
     assert train["gate_device"].default == "cuda"
@@ -553,3 +560,31 @@ def test_the_stage_body_no_longer_names_a_mount_or_a_volume(name: str) -> None:
             f"{_STAGES[name]} still names {banned!r}. Every mount is a ``roots`` field and every "
             f"commit is a callback; a body that can still reach a Volume is not off-Modal-able."
         )
+
+def test_the_shared_helpers_are_imported_by_both_callers_not_threaded_between_them() -> None:
+    """One definition of each, in a Modal-free home, imported by the stage AND by ``modal/fns.py``.
+
+    They used to live in ``modal/fns.py`` and be passed into the stage as parameters, because two
+    H3 structural tests AST-require real nodes and a re-export satisfies neither. Relocating them
+    satisfies those tests by moving what they scan, and it deletes the threading: a parameter whose
+    only ever argument is one fixed function is a seam that does not seam anything.
+    """
+    import signet_trainer.stages.qwen_edit as stage_mod
+
+    from signet_trainer.data.source_keys import PRECOMPUTED_SOURCE_OUTPUT_KEYS
+    from signet_trainer.prep.manifest import _h3_manifest_rows, _h3_open_reference_image
+
+    assert stage_mod._h3_manifest_rows is _h3_manifest_rows
+    assert stage_mod._h3_open_reference_image is _h3_open_reference_image
+    assert stage_mod._PRECOMPUTED_SOURCE_OUTPUT_KEYS is PRECOMPUTED_SOURCE_OUTPUT_KEYS
+
+    fns_src = _FNS.read_text(encoding="utf-8")
+    for module in ("signet_trainer.prep.manifest", "signet_trainer.data.source_keys"):
+        assert module in fns_src, (
+            f"modal/fns.py must import from {module} — its H3 stages call the same helpers, and a "
+            f"second definition is the drift the relocation exists to prevent"
+        )
+    for wrapper in _STAGES:
+        body = ast.unparse(_wrapper(wrapper))
+        for gone in ("manifest_rows=", "open_image=", "qwen_output_rel=", "source_output_keys="):
+            assert gone not in body, f"{wrapper} still threads {gone!r} into the stage"

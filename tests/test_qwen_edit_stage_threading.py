@@ -127,7 +127,10 @@ def stubs(monkeypatch: pytest.MonkeyPatch) -> _Recorder:
     return rec
 
 
-def _run(corpus: dict[str, Any], stubs: _Recorder, **overrides: Any) -> str:
+def _run(
+    corpus: dict[str, Any], stubs: _Recorder, monkeypatch: pytest.MonkeyPatch,
+    **overrides: Any,
+) -> str:
     from PIL import Image
 
     def _manifest_rows(metadata_path: str, **kwargs: Any) -> list[dict]:
@@ -164,20 +167,23 @@ def _run(corpus: dict[str, Any], stubs: _Recorder, **overrides: Any) -> str:
         "vae_id": "qwen-image-edit-2511/vae",
         "text_encoder_id": "qwen-image-edit-2511/text_encoder",
         "pipeline_root_id": "qwen-image-edit-2511",
-        "manifest_rows": _manifest_rows,
-        "open_image": _open_image,
-        "qwen_output_rel": _qwen_output_rel,
         "commit": _commit,
     }
     kwargs.update(overrides)
+    # The three manifest helpers are MODULE-LEVEL imports in the stage now, not parameters, so they
+    # are bound over rather than passed. Same proof either way: what the body reaches for is what
+    # gets recorded, and a body that stopped reaching for one of them fails the assertions below.
+    monkeypatch.setattr(f"{_STAGE}._h3_manifest_rows", _manifest_rows)
+    monkeypatch.setattr(f"{_STAGE}._h3_open_reference_image", _open_image)
+    monkeypatch.setattr(f"{_STAGE}._qwen_edit_output_rel", _qwen_output_rel)
     return run_qwen_edit_preprocess(**kwargs)
 
 
 def test_the_stage_runs_end_to_end_and_reaches_every_injected_callable(
-    corpus: dict[str, Any], stubs: _Recorder
+    corpus: dict[str, Any], stubs: _Recorder, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The four injected callables are USED, in the stage's documented order, exactly once each."""
-    summary = _run(corpus, stubs)
+    summary = _run(corpus, stubs, monkeypatch)
 
     names = stubs.names()
     assert names.count("manifest_rows") == 1, "the manifest walk must go through the injected reader"
@@ -196,10 +202,10 @@ def test_the_stage_runs_end_to_end_and_reaches_every_injected_callable(
 
 
 def test_every_component_path_is_composed_from_roots_weights(
-    corpus: dict[str, Any], stubs: _Recorder
+    corpus: dict[str, Any], stubs: _Recorder, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """``roots.weights`` is what ``WEIGHTS_DIR`` was: each component is addressed under it."""
-    _run(corpus, stubs)
+    _run(corpus, stubs, monkeypatch)
     weights = corpus["roots"].weights
 
     assert stubs.payload("arch_gate")["checkpoint_path"] == str(
@@ -217,10 +223,10 @@ def test_every_component_path_is_composed_from_roots_weights(
 
 
 def test_the_cache_is_written_under_the_output_dir_at_the_injected_rel(
-    corpus: dict[str, Any], stubs: _Recorder
+    corpus: dict[str, Any], stubs: _Recorder, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """``output_dir`` and the injected ``qwen_output_rel`` decide where every payload lands."""
-    _run(corpus, stubs)
+    _run(corpus, stubs, monkeypatch)
     output_root = corpus["roots"].dataset / "precomputed_r1"
     writes = [p for name, p in stubs.calls if name == "write"]
     assert len(writes) == 2, "one text payload (PHASE A) + one target/control payload (PHASE B)"
@@ -231,7 +237,7 @@ def test_the_cache_is_written_under_the_output_dir_at_the_injected_rel(
 
 
 def test_open_image_is_the_only_route_to_a_source_file(
-    corpus: dict[str, Any], stubs: _Recorder
+    corpus: dict[str, Any], stubs: _Recorder, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Both channels open their sources through the INJECTED reader, control dirs manifest-relative.
 
@@ -239,7 +245,7 @@ def test_open_image_is_the_only_route_to_a_source_file(
     the body's own banner names. Three opens for one sample: the control at the VL budget, the
     target, and the control again at the VAE budget.
     """
-    _run(corpus, stubs)
+    _run(corpus, stubs, monkeypatch)
     opened = [p for name, p in stubs.calls if name == "open_image"]
     control = str(corpus["data_root"] / "input" / "s1.png")
     target = str(corpus["data_root"] / "frames/s1.png")
@@ -253,7 +259,7 @@ def test_open_image_is_the_only_route_to_a_source_file(
 
 
 def test_gate_device_is_threaded_and_defaults_to_the_modal_value(
-    corpus: dict[str, Any], stubs: _Recorder
+    corpus: dict[str, Any], stubs: _Recorder, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Default ``"cuda"`` = the Modal call; ``"cpu"`` reaches the gate and nothing else.
 
@@ -261,7 +267,7 @@ def test_gate_device_is_threaded_and_defaults_to_the_modal_value(
     loading it to the host costs nothing but RAM. If it were accepted and ignored, ``--gate-on-cpu``
     would be a flag that quietly did nothing on a card that then OOMs.
     """
-    _run(corpus, stubs)
+    _run(corpus, stubs, monkeypatch)
     assert stubs.payload("arch_gate")["device"] == "cuda"
     assert stubs.payload("arch_gate")["release"] is True, (
         "release=True is what frees the transformer before the Qwen2.5-VL encoder loads; the two "
@@ -269,7 +275,7 @@ def test_gate_device_is_threaded_and_defaults_to_the_modal_value(
     )
 
     stubs.calls.clear()
-    _run(corpus, stubs, gate_device="cpu")
+    _run(corpus, stubs, monkeypatch, gate_device="cpu")
     assert stubs.payload("arch_gate")["device"] == "cpu"
     assert stubs.payload("load_text_encoder")["device"] == "cuda", (
         "only the GATE moves: PHASE A's encoder placement is the stage's own and is not a knob"
@@ -277,17 +283,16 @@ def test_gate_device_is_threaded_and_defaults_to_the_modal_value(
 
 
 def test_a_missing_seam_parameter_is_a_typeerror_before_anything_loads(
-    corpus: dict[str, Any], stubs: _Recorder
+    corpus: dict[str, Any], stubs: _Recorder, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The ``fns.py`` contract survives the move: a threading gap raises at the call, not inside.
 
     "With no defaults a threading gap is a ``TypeError`` at dispatch, before a container is even
     allocated, instead of a silent wrong default inside a paid one."
     """
-    with pytest.raises(TypeError, match="manifest_rows"):
-        run_qwen_edit_preprocess(  # ``manifest_rows`` omitted — the whole point
+    with pytest.raises(TypeError, match="metadata_path"):
+        run_qwen_edit_preprocess(  # ``metadata_path`` omitted — the whole point
             roots=corpus["roots"],
-            metadata_path=corpus["metadata_path"],
             output_dir="unused",
             control_dirs=(),
             control_slots=0,
@@ -304,7 +309,5 @@ def test_a_missing_seam_parameter_is_a_typeerror_before_anything_loads(
             vae_id="v",
             text_encoder_id="t",
             pipeline_root_id="p",
-            open_image=lambda p: None,
-            qwen_output_rel=lambda p: Path(p),
         )
     assert not stubs.names(), "nothing may load before the signature is satisfied"
