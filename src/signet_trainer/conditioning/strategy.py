@@ -52,6 +52,39 @@ VIDEO_LATENT_CHANNELS: int = 128
 #: RoPE positional dims: 3 for video (frame/height/width), 1 for audio.
 VIDEO_N_POS_DIMS: int = 3
 
+#: ORDERED reference-slot latent dir names (Stage 1.5, LTX-2.5 multi-reference). Slot i (1-based)
+#: ALWAYS encodes to ``REFERENCE_LATENT_DIRS[i - 1]`` under ``data.preprocessed_data_root`` — the
+#: dir name is fixed BY INDEX and is deliberately NOT config-driven: ``_PRECOMPUTED_SOURCE_OUTPUT_KEYS``
+#: (modal/fns.py) must stay an ``ast.literal_eval``-able literal dict (welded by
+#: tests/test_h3_preprocess_wiring.py) and ``data/precomputed.py::_VIDEO_LATENT_SOURCE_DIRS`` is a
+#: static frozenset, so a configurable dir name would be the unwired-knob class schema rule 6b
+#: already refuses for ``reference_latents_dir``. Slot 1 keeps the LEGACY name so a single-slot
+#: multi-reference config reads the SAME dir a 2.3 ic_lora cache already writes.
+#:
+#: This module is the single home for both tuples because it is the contract module every consumer
+#: can already import: it holds ``ModelInputs.ref_seq_len`` itself, imports only stdlib + torch, and
+#: has no ``train`` / ``modal`` / ``ltx_core`` dependency to drag in (config, conditioning, prep,
+#: train and modal all read them from here rather than re-spelling the strings).
+REFERENCE_LATENT_DIRS: tuple[str, ...] = (
+    "reference_latents",
+    "reference_latents_2",
+    "reference_latents_3",
+)
+
+#: The ``PrecomputedDataset`` output key each slot's latents arrive under, parallel to
+#: ``REFERENCE_LATENT_DIRS`` (slot 1 keeps the legacy ``ref_latent_conditions`` key the 2.3
+#: ``ICLoraStrategy`` already reads, so the N == 1 path is unchanged).
+REFERENCE_BATCH_KEYS: tuple[str, ...] = (
+    "ref_latent_conditions",
+    "ref_latent_conditions_2",
+    "ref_latent_conditions_3",
+)
+
+#: Ceiling on ordered reference slots. Mirrors H3's ``references_per_sample`` ceiling and its
+#: reason: the doubled-sequence token cost is never priced past 3 prefixes anywhere in the dry-run
+#: budget, so a 4th slot would reach a metered container with an unpriced sequence length.
+MAX_REFERENCE_SLOTS: int = 3
+
 
 def compute_seq_len(width: int, height: int, frames: int) -> int:
     """Video latent token count for raw pixel dims [W, H, F] (patch_size=1 ⇒ one token/cell).
@@ -111,7 +144,10 @@ class ModelInputs:
         audio_targets     [B, T, D] | None
         video_loss_mask   [B, T] bool         True = compute loss = ~conditioning_mask
         audio_loss_mask   [B, T] bool | None
-        ref_seq_len       int | None          IC-LoRA (Phase 7) ONLY: length of the reference prefix
+        ref_seq_len       int | None          IC-LoRA ONLY: TOTAL length of the reference
+                                              prefix — the SUM over every ordered reference
+                                              slot (Stage 1.5 multi-reference), which is the
+                                              single-prefix length in the N == 1 case.
     """
 
     video: Modality

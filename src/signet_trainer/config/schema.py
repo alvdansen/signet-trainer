@@ -48,10 +48,12 @@ from signet_trainer.config.validators import (
     H3_PHASE10_REFERENCES_PER_SAMPLE,
     H3_RESIDENT_GIB_RANK64,
     H3_VISUAL_CONDITION_PIN,
+    MAX_REFERENCE_SLOTS,
     QWEN_EDIT_CONDITION_IMAGE_SIZE,
     QWEN_EDIT_LORA_TARGET_REGEX,
     QWEN_EDIT_MAX_CONTROL_SLOTS,
     QWEN_EDIT_VAE_IMAGE_SIZE,
+    REFERENCE_LATENT_DIRS,
     assert_h3_frame_count_is_renderable,
     h3_aligned_num_frames,
     h3_packed_seq_len,
@@ -64,6 +66,7 @@ from signet_trainer.config.validators import (
     validate_batch_size,
     validate_conditioning_items,
     validate_conditioning_mode,
+    validate_frames,
     validate_h3_frames,
     validate_h3_gpu_budget_coherence,
     validate_h3_gpu_rate_coherence,
@@ -79,6 +82,7 @@ from signet_trainer.config.validators import (
     validate_qwen_edit_rank_alpha_lock,
     validate_qwen_edit_resolution_buckets,
     validate_qwen_edit_row_budget,
+    validate_reference_slot_column,
     validate_resolution_buckets,
     validate_training_dims,
     validate_volume_relative_path,
@@ -2084,6 +2088,57 @@ class ConditioningItem(_Base):
     )
 
 
+class ReferenceSlot(_Base):
+    """ONE ordered IC-LoRA reference slot: which metadata column names its media, and its length.
+
+    LTX-2.5 Stage 1.5. The slot LIST is ordered and the ORDER IS LOAD-BEARING: every prefix sits at
+    RoPE t=0 (upstream ``flexible.py`` builds each condition's positions independently, with a
+    temporal offset only for ``temporal_sf > 1``), so slots are distinguished by SEQUENCE ORDER and
+    CONTENT alone. The adapter learns the order because the dataset fixes it — keep the columns in
+    the same role order across every sample.
+
+    There is deliberately NO per-slot ``latents_dir``: the output dir is fixed BY INDEX
+    (``conditioning.strategy.REFERENCE_LATENT_DIRS``), because ``_PRECOMPUTED_SOURCE_OUTPUT_KEYS``
+    (modal/fns.py) must stay an ``ast.literal_eval``-able literal and
+    ``data/precomputed.py::_VIDEO_LATENT_SOURCE_DIRS`` is a static frozenset — a configurable dir
+    name is exactly the unwired knob rule 6b already refuses for ``reference_latents_dir``.
+
+    ``image`` semantics: a slot's media is whatever the column points at (a PNG still or a clip);
+    upstream ``compute_latents`` accepts both (``process_videos.py:159-161``, images load as
+    ``[C, 1, H, W]`` at fps 1.0). Existence is NOT checked locally (Pitfall 1) — it resolves
+    Modal-side where the dataset Volume mounts.
+    """
+
+    column: str = Field(
+        ...,
+        description="metadata.jsonl column naming this slot's reference media (PNG still or clip). "
+        "MUST NOT be one of upstream's own role / legacy-alias column names — see "
+        "validators.UPSTREAM_DATASET_ROLE_COLUMNS for the two metered failure modes that refusal "
+        "closes. Use neutral names: 'ref_1', 'ref_2', 'ref_3'.",
+    )
+    frames: int = Field(
+        default=1,
+        description="Pixel frame count for THIS slot's media, obeying the LTX frame law "
+        "((F-1) % 8 == 0; F=1 is legal and is the image-reference case). Priced per slot in the "
+        "dry-run (ref tokens = (H//32)*(W//32)*((frames-1)//8+1)) and checked against the encoded "
+        "latent at the train-side per-slot preflight. Cross-field validated against the target "
+        "bucket frame counts at SignetConfig load: only 1 (an image reference) or the target F "
+        "itself are supported, because signet applies NO temporal offset to reference positions "
+        "(conditioning/ic_lora.py) and upstream's own `_infer_temporal_scale_factor` shift is not "
+        "ported.",
+    )
+
+    @field_validator("column")
+    @classmethod
+    def _check_column(cls, v: str) -> str:
+        return validate_reference_slot_column(v)
+
+    @field_validator("frames")
+    @classmethod
+    def _check_frames(cls, v: int) -> int:
+        return validate_frames(v)
+
+
 class ConditioningConfig(_Base):
     """Reference-control block. Phase 5 adds single-frame, Phase 6 adds multi-frame; ``mode`` is an
     allowlist (D-NOHARDCODE).
@@ -2187,6 +2242,18 @@ class ConditioningConfig(_Base):
         default="reference_path",
         description="metadata.jsonl column naming each sample's reference clip, consumed by the "
         "paired preprocess (07-06/07-11). Only valid in mode == 'ic_lora'.",
+    )
+    references: list[ReferenceSlot] | None = Field(
+        default=None,
+        description="ORDERED IC-LoRA reference slots (LTX-2.5 Stage 1.5). 1..3 entries; the order "
+        "is load-bearing (all prefixes sit at RoPE t=0, so slots are distinguished by sequence "
+        "order and content only). ABSENT (None) is the default and is EXACTLY today's behaviour: "
+        "one slot from the legacy reference_column / reference_latents_dir fields, every shipped "
+        "2.3 ic_lora config byte-identical. PRESENT requires mode == 'ic_lora', "
+        "model.ltx_generation == '2.5', and the legacy reference_* fields at their defaults (no "
+        "silently-ignored config block). Slot i encodes to "
+        "conditioning.strategy.REFERENCE_LATENT_DIRS[i-1] under data.preprocessed_data_root — the "
+        "dir name is fixed by index, never configurable.",
     )
     seg_palette_name: str = Field(
         default="compact_driving_v1",
@@ -2375,6 +2442,77 @@ class ConditioningConfig(_Base):
                     "first_frame_conditioning_strength is non-default while mode == 'ic_lora': it is "
                     "consumed by NO ic_lora training path, so the value would be silently ignored "
                     "(WR-02). Remove it (or keep the 1.0 default) until a phase wires strength in."
+                )
+        # 6c-2) LTX-2.5 Stage 1.5 ORDERED MULTI-REFERENCE (``references``) — the same bidirectional
+        #     lean field-split as rule 6, kept as its OWN block because the field is a LIST whose
+        #     "default" is ABSENCE (None), not a scalar comparison, and because its guards are
+        #     structural (count, uniqueness, upstream-role columns) rather than mode-membership.
+        #     REVERSE first: a slot list under any non-ic_lora mode reaches no strategy at all.
+        if self.references is not None and self.mode != "ic_lora":
+            raise ValueError(
+                f"conditioning.references is set while mode is {self.mode!r}: ordered reference "
+                f"slots are consumed ONLY by the IC-LoRA strategy (ICLoraStrategy concatenates one "
+                f"clean prefix per slot), so the list would be silently ignored in any other mode "
+                f"(lean field-split — no silently-ignored config block). Remove it or set "
+                f"mode: ic_lora."
+            )
+        if self.references is not None:
+            # (a) count. 1..MAX_REFERENCE_SLOTS. The ceiling mirrors H3's references_per_sample and
+            #     its reason: nothing in the dry-run budget prices a 4th prefix, so a 4-slot config
+            #     would reach a metered container with an unpriced sequence length.
+            if not 1 <= len(self.references) <= MAX_REFERENCE_SLOTS:
+                raise ValueError(
+                    f"conditioning.references has {len(self.references)} slot(s): 1..{MAX_REFERENCE_SLOTS} "
+                    f"are supported (the dir names are fixed by index — {list(REFERENCE_LATENT_DIRS)} — "
+                    f"and the dry-run seq-len budget prices at most {MAX_REFERENCE_SLOTS} prefixes, so a "
+                    f"further slot would reach a metered container with an unpriced sequence length)."
+                )
+            # (b) uniqueness. Two slots on ONE column encode the same media twice into two dirs and
+            #     train a prefix pair that carries no independent information — a data-shaped bug
+            #     that looks like a working 2-reference run.
+            columns = [slot.column for slot in self.references]
+            if len(set(columns)) != len(columns):
+                dupes = sorted({c for c in columns if columns.count(c) > 1})
+                raise ValueError(
+                    f"conditioning.references has duplicate column(s) {dupes}: each ordered slot "
+                    f"must name a DISTINCT metadata.jsonl column (two slots on one column encode "
+                    f"the same media into two dirs and train a prefix pair carrying no independent "
+                    f"information)."
+                )
+            # (c) FORWARD lean field-split against the LEGACY single-reference fields. Both surfaces
+            #     describe "where the reference comes from"; with both set, one of them is silently
+            #     ignored — reference_column is read by the 2.3 preprocess arm only, and
+            #     reference_latents_dir by nothing at all (rule 6b).
+            legacy_conflicts = []
+            if self.reference_column != "reference_path":
+                legacy_conflicts.append(f"reference_column={self.reference_column!r}")
+            if self.reference_latents_dir != "reference_latents":
+                legacy_conflicts.append(f"reference_latents_dir={self.reference_latents_dir!r}")
+            if legacy_conflicts:
+                raise ValueError(
+                    f"conditioning.references is set AND the legacy single-reference field(s) "
+                    f"{legacy_conflicts} are non-default: the two surfaces describe the same thing "
+                    f"and the legacy ones would be silently ignored (the ordered slot list owns "
+                    f"both the columns and the — index-fixed — dirs). Keep the legacy fields at "
+                    f"their defaults, or drop `references` and use the single-reference surface."
+                )
+            # (d) reference_downscale_factor. Under `references`, EVERY slot is encoded by an
+            #     explicit per-slot compute_latents call, and NOTHING calls upstream's
+            #     compute_scaled_resolution_buckets (process_videos.py:1318-1350) on those buckets —
+            #     so a factor != 1 would scale nothing at encode time while the strategy still
+            #     scaled the RoPE reference positions by it, producing positions that disagree with
+            #     the encoded latents. Unwired-knob refusal (WR-01 shape), naming the follow-up.
+            if self.reference_downscale_factor != 1:
+                raise ValueError(
+                    f"conditioning.reference_downscale_factor is {self.reference_downscale_factor} "
+                    f"(non-default) while conditioning.references is set: under ordered slots every "
+                    f"slot is encoded by its OWN explicit compute_latents call and NOTHING applies "
+                    f"upstream's compute_scaled_resolution_buckets to the slot buckets, so the "
+                    f"factor would scale nothing at encode time while ICLoraStrategy still scaled "
+                    f"the RoPE reference positions by it — positions disagreeing with the encoded "
+                    f"latents (unwired knob). Threading the factor into "
+                    f"prep/ltx25_reference_encode.encode_reference_slots is what would land it. "
+                    f"Keep reference_downscale_factor: 1."
                 )
         # 6d) Phase 9 (INPAINT) lean field-split — SAME bidirectional shape as the ic_lora rule 6.
         #     FORWARD: inpaint_mask_dir / inpaint_mask_probability carry the masked-region inpaint
@@ -2968,6 +3106,52 @@ class SignetConfig(_Base):
                 "issue #53 D1) — not touched by Stage 1. Set validation.two_stage_upscale: false "
                 "for a Stage-1 LTX-2.5 train run."
             )
+        # LTX-2.5 Stage 1.5 REVERSE guard — ordered multi-reference is a 2.5-ARM feature. The 2.3
+        # arms read `conditioning.references` NOWHERE: `fns.preprocess` takes a single
+        # `reference_column` (entrypoint._reference_encode_params), `fns.train` builds its 3-source
+        # dataset from the single legacy `reference_latents` source, and neither ever sees a slot
+        # list — so a 2.3 config carrying `references` would encode and train SINGLE-slot with no
+        # error at all: the silently-ignored-block class the lean field-split exists for. It lives
+        # HERE and not on ConditioningConfig because the generation lives on `model`, which a
+        # sub-model validator cannot see (same reason as the ltx25-block guard above).
+        if self.conditioning.references is not None and self.model.ltx_generation != "2.5":
+            raise ValueError(
+                f"conditioning.references is set while model.ltx_generation is "
+                f"{self.model.ltx_generation!r}: ordered multi-reference conditioning is "
+                f"implemented on the LTX-2.5 arm only (ltx25_preprocess encodes one latents dir per "
+                f"slot; ltx25_train builds the N-source dataset). The 2.3 preprocess/train arms read "
+                f"a SINGLE reference_column and would silently encode and train one slot, ignoring "
+                f"the rest (lean field-split — no silently-ignored config block). Set "
+                f"model.ltx_generation: '2.5', or use the single-reference surface "
+                f"(conditioning.reference_column) for a 2.3 run."
+            )
+        # LTX-2.5 Stage 1.5 — per-slot frame law against the TARGET geometry (refutation SHOULD-15).
+        # signet applies NO temporal offset to reference RoPE positions (conditioning/ic_lora.py
+        # builds each prefix's positions at its own latent dims, all starting at t=0); upstream
+        # shifts reference positions only when `temporal_sf > 1` (flexible.py:642-656) and returns 1
+        # for a 1-frame reference (:710-715). So exactly two slot lengths are honestly supported: a
+        # 1-frame IMAGE reference, or a reference the same length as the target. Anything between
+        # would train against positions that silently misdescribe the media —
+        # `_infer_temporal_scale_factor` is the unported piece that would land it.
+        if self.conditioning.references is not None:
+            target_frames = {int(self.training_dims[2])}
+            for bucket in self.data.resolution_buckets:
+                target_frames.add(int(bucket.split("x")[2]))
+            for i, slot in enumerate(self.conditioning.references):
+                bad = sorted(f for f in target_frames if slot.frames not in (1, f))
+                if bad:
+                    raise ValueError(
+                        f"conditioning.references[{i}].frames is {slot.frames}, which is neither 1 "
+                        f"nor the target frame count for bucket length(s) {bad} "
+                        f"(training_dims F={self.training_dims[2]}, data.resolution_buckets "
+                        f"{self.data.resolution_buckets}). signet applies NO temporal offset to "
+                        f"reference RoPE positions (conditioning/ic_lora.py builds every prefix at "
+                        f"t=0) and upstream's temporal shift "
+                        f"(_infer_temporal_scale_factor / flexible.py:642-656) is NOT ported, so a "
+                        f"slot length between 1 and the target would train against positions that "
+                        f"misdescribe its media. Use frames: 1 (an image reference) or a slot "
+                        f"length equal to every target bucket's F."
+                    )
         # Family #4 REVERSE guard (slice A) — the multi-source block. Same bidirectional
         # lean-field-split shape as the h3 / qwen_edit guards above, with one difference worth
         # stating: those blocks are UNIMPLEMENTED-elsewhere, whereas ``data.sources`` is a coherent
