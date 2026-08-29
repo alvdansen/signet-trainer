@@ -667,6 +667,13 @@ def train(config_yaml: str) -> None:
         should_warm_start,
         train_loop,
     )
+    from signet_trainer.train.run_provenance import write_run_provenance  # noqa: PLC0415
+    from signet_trainer.train.text_connector import (  # noqa: PLC0415
+        TEXT_CONTEXT_POST,
+        TEXT_CONTEXT_PRE,
+        build_text_connector,
+        upstream_additive_mask,
+    )
     from signet_trainer.train.validate_gate import run_validation_gate  # noqa: PLC0415
 
     from signet_trainer.config.mode_gate import validate_mode_config  # noqa: PLC0415
@@ -1159,6 +1166,58 @@ def train(config_yaml: str) -> None:
         uniform_prob=config.training.uniform_prob, std=config.training.timestep_std
     )
 
+    # ── (8c) the text-embedding connector (training.apply_text_connector, default False) ─────────
+    # Upstream applies the connector to the cached PRE-connector Gemma features inside its own
+    # training step (ltx_trainer/trainer.py:367-386) before the strategy runs; signet never did, so
+    # every LTX adapter it has trained saw pre-connector, LEFT-padded features. Built here, ONCE, on
+    # CPU then moved to the GPU (run-6 OOM discipline — see build_text_connector), and left resident
+    # for the whole run: it is frozen checkpoint weight, ~1-3GB of connector params, needed every
+    # step, and it is NOT the text encoder (Gemma is freed above; this survives that).
+    _text_connector = None
+    _text_additive_mask_fn = None
+    _text_context = TEXT_CONTEXT_PRE
+    if config.training.apply_text_connector:
+        _text_connector, _emb_processor = build_text_connector(
+            checkpoint_path,
+            text_encoder_path,
+            # 2.3 checkpoints are monolithic: the projections ride with the transformer, so
+            # embedding_weight_paths resolves them from model_id alone. (The 2.3 pin's loader does
+            # not even take gemma_model_path — build_text_connector inspects and branches.)
+            projections_path=None,
+            device=device,
+            dtype=torch.bfloat16,
+        )
+        _text_additive_mask_fn = upstream_additive_mask()
+        _text_context = TEXT_CONTEXT_POST
+        print(
+            "[train] text connector ARMED (training.apply_text_connector: true) — cached Gemma "
+            "features go through EmbeddingsProcessor.create_embeddings before every strategy call "
+            "(upstream trainer.py:367-386); context becomes RIGHT-padded. This adapter must be "
+            "SAMPLED post-connector.",
+            flush=True,
+        )
+    else:
+        print(
+            "[train] text connector OFF (training.apply_text_connector: false, the default) — the "
+            "cached PRE-connector features reach the transformer unchanged, matching every signet "
+            "LTX adapter trained to date. This adapter must be SAMPLED pre-connector.",
+            flush=True,
+        )
+    # Stamped BEFORE the loop and before the first commit (commit-or-vanish): a sampler resolving
+    # --context auto reads this rather than guessing which side of the flag the run was on.
+    write_run_provenance(
+        CHECKPOINTS_DIR / config.output_dir,
+        text_context=_text_context,
+        extra={
+            "family": config.model.family,
+            "ltx_generation": config.model.ltx_generation,
+            "output_dir": config.output_dir,
+            "apply_text_connector": bool(config.training.apply_text_connector),
+        },
+    )
+    if checkpoints_vol is not None:
+        checkpoints_vol.commit()
+
     # ── (9) the step-driven loop: "done" == checkpoint-step-{max_steps} committed to the Volume ─
     final_step = train_loop(
         model,
@@ -1170,6 +1229,8 @@ def train(config_yaml: str) -> None:
         config,
         checkpoints_vol,  # commit-per-save: a preemption can't vanish an uncommitted checkpoint.
         on_checkpoint=_in_loop_sample,  # OFFL-02 mid-run in-loop sample at every checkpoint boundary.
+        text_connector=_text_connector,
+        text_additive_mask_fn=_text_additive_mask_fn,
     )
     print(
         f"[train] done — reached step {final_step}/{config.training.max_steps}; final checkpoint "
@@ -1269,6 +1330,13 @@ def ltx25_train(config_yaml: str) -> None:
         build_scheduler,
         should_warm_start,
         train_loop,
+    )
+    from signet_trainer.train.run_provenance import write_run_provenance  # noqa: PLC0415
+    from signet_trainer.train.text_connector import (  # noqa: PLC0415
+        TEXT_CONTEXT_POST,
+        TEXT_CONTEXT_PRE,
+        build_text_connector,
+        upstream_additive_mask,
     )
 
     # ── (2) load + revalidate the config in-container ────────────────────────────────────────────
@@ -1457,6 +1525,65 @@ def ltx25_train(config_yaml: str) -> None:
         uniform_prob=config.training.uniform_prob, std=config.training.timestep_std
     )
 
+    # ── (7c) the text-embedding connector (training.apply_text_connector, default False) ─────────
+    # Same call shape as train()'s — the ONE difference is the loader signature. At the 2.5 pin
+    # (v1.2.0) load_embeddings_processor takes gemma_model_path and its checkpoint_path is
+    # embedding_weight_paths(transformer, text_encoder): a SPLIT pack keeps the text projections in
+    # the packed Gemma-4 safetensors, not the transformer (model_loader.py:95-115). That branch is
+    # selected by inspecting the installed signature inside build_text_connector, so the same helper
+    # serves both images. Gemma itself is never loaded on this arm (with_text_encoder=False) — the
+    # connector is loaded from the checkpoint pair and needs no text encoder at runtime.
+    _text_connector = None
+    _text_additive_mask_fn = None
+    _text_context = TEXT_CONTEXT_PRE
+    if config.training.apply_text_connector:
+        # A SPLIT pack keeps the text projections in the PACKED text-encoder safetensors, not in
+        # the transformer. Two config shapes are legal and the schema guarantees one of them here:
+        # model.text_encoder_id already names that packed file (the live 2.5 configs), in which case
+        # embedding_weight_paths derives the pair itself and this stays None; or it names the Gemma
+        # root dir, in which case ltx25.text_encoder_projections_path names the packed file and is
+        # resolved under WEIGHTS_DIR exactly like video_vae_path. Refused at config load otherwise.
+        _projections_path = (
+            _resolve_under_weights(config.ltx25.text_encoder_projections_path)
+            if config.ltx25.text_encoder_projections_path
+            else None
+        )
+        _text_connector, _emb_processor = build_text_connector(
+            checkpoint_path,
+            text_encoder_path,
+            projections_path=_projections_path,
+            device=device,
+            dtype=torch.bfloat16,
+        )
+        _text_additive_mask_fn = upstream_additive_mask()
+        _text_context = TEXT_CONTEXT_POST
+        print(
+            "[ltx25_train] text connector ARMED (training.apply_text_connector: true) — cached "
+            "Gemma-4 features go through EmbeddingsProcessor.create_embeddings before every "
+            "strategy call (upstream trainer.py:367-386); context becomes RIGHT-padded. This "
+            "adapter must be SAMPLED post-connector.",
+            flush=True,
+        )
+    else:
+        print(
+            "[ltx25_train] text connector OFF (training.apply_text_connector: false, the default) "
+            "— the cached PRE-connector features reach the transformer unchanged, matching every "
+            "signet LTX adapter trained to date. This adapter must be SAMPLED pre-connector.",
+            flush=True,
+        )
+    write_run_provenance(
+        CHECKPOINTS_DIR / config.output_dir,
+        text_context=_text_context,
+        extra={
+            "family": config.model.family,
+            "ltx_generation": config.model.ltx_generation,
+            "output_dir": config.output_dir,
+            "apply_text_connector": bool(config.training.apply_text_connector),
+        },
+    )
+    if checkpoints_vol is not None:
+        checkpoints_vol.commit()
+
     # ── (8) the step-driven loop — "done" == checkpoint-step-{max_steps} committed to the Volume ─
     final_step = train_loop(
         model,
@@ -1468,6 +1595,8 @@ def ltx25_train(config_yaml: str) -> None:
         config,
         checkpoints_vol,
         on_checkpoint=None,  # no in-loop sampler (deviation #3) — nothing to fire on checkpoint.
+        text_connector=_text_connector,
+        text_additive_mask_fn=_text_additive_mask_fn,
     )
     print(
         f"[ltx25_train] done — reached step {final_step}/{config.training.max_steps}; final "
@@ -8087,12 +8216,13 @@ def _wan_cold_path_probe(where: str, musubi_root: str) -> str:
     The subprocess-runner equivalent of ``_qwen_edit_cold_path_probe``: there is no ``import
     diffusers`` to check here because signet does not call into musubi as a library — it EXECUTES
     it — so the honest cold-path check is that the three scripts exist at the CWD this stage will
-    use and that ``accelerate`` is on PATH.
+    use, that the package they re-export is importable, and that ``accelerate`` is on PATH.
 
     Cheap and worth it: an unpinned/renamed upstream layout otherwise surfaces as
     ``python: can't open file 'wan_cache_latents.py'`` in a metered container, after the A100 is
     already billing, and reads as a signet bug rather than a checkout one.
     """
+    import importlib.util  # noqa: PLC0415
     import shutil  # noqa: PLC0415
     from pathlib import Path as _Path  # noqa: PLC0415
 
@@ -8114,17 +8244,30 @@ def _wan_cold_path_probe(where: str, musubi_root: str) -> str:
             f"may be too. Aborting before any weight is touched — do NOT 'fix' this by searching "
             f"for the scripts, re-pin MUSUBI_TUNER_COMMIT_SHA in modal/app.py."
         )
+    # The three scripts EXISTING is a weaker check than it reads at the pinned SHA, and the gap it
+    # leaves is exactly the one that shipped: upstream moved to a src layout, so each root
+    # ``wan_*.py`` is a ONE-LINE re-export of ``musubi_tuner.*``. A clone with no install satisfies
+    # the ``is_file()`` check above and then dies with ModuleNotFoundError from inside the
+    # subprocess, on a billing A100. ``find_spec`` asks the cheap question here instead — stdlib
+    # only, which this container requires (see ``_wan_require_backend``).
+    if importlib.util.find_spec("musubi_tuner") is None:
+        raise RuntimeError(
+            f"[{where}] musubi_tuner is not importable: the root wan_*.py scripts at the pinned "
+            f"SHA are one-line re-exports of musubi_tuner.*, so the ``pip install -e .`` step did "
+            f"not take. Fix wan_musubi_image and rebuild."
+        )
     launcher = shutil.which("accelerate")
     if launcher is None:
         raise RuntimeError(
             f"[{where}] 'accelerate' is not on PATH in this container. musubi's training entry "
             f"point is launched as ``accelerate launch`` (train_kohya.py:131); it arrives via "
-            f"musubi's own requirements.txt, so its absence means that install step did not take. "
+            f"``accelerate==1.6.0`` in musubi's pyproject.toml (the ``pip install -e .`` step in "
+            f"wan_musubi_image), so its absence means that install did not take. "
             f"Fix the image (modal/app.wan_musubi_image) and rebuild — T-03-SC."
         )
     line = (
         f"[{where}] cold-path OK — musubi checkout at {musubi_root} carries all "
-        f"{len(scripts)} entry point(s); accelerate at {launcher}"
+        f"{len(scripts)} entry point(s) and an importable musubi_tuner; accelerate at {launcher}"
     )
     print(line)
     return line

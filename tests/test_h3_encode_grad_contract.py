@@ -596,6 +596,15 @@ _FORWARD_SITE_REGISTRY: dict[tuple[str, str, str, str | None], tuple[str, str]] 
         _TRAINING_STEP,
         "the loop invoking whichever training step the family supplies.",
     ),
+    ("train/text_connector.py", "apply_text_connector", "create_embeddings", None): (
+        _GRAD_FREE_REQUIRED,
+        "the LTX text-embedding connector (EmbeddingsProcessor.create_embeddings), applied to the "
+        "cached Gemma features once per batch before the strategy. It runs INSIDE the training step "
+        "but is not part of the trained graph: the connector is frozen checkpoint weight, never in "
+        "the optimizer, and its inputs are constants read off disk. Upstream calls it bare "
+        "(trainer.py:381); signet wraps it in no_grad — numerically identical, and it keeps the "
+        "text_conditions tensors leaf constants exactly as the pre-connector path left them.",
+    ),
     ("train/loop.py", "train_loop", "on_checkpoint", None): (
         _NOT_A_MODEL_FORWARD,
         "the in-loop render CALLBACK; the render it triggers carries its own no-grad context.",

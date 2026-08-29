@@ -66,6 +66,10 @@ def test_byte_identity_regression_dump_is_unaffected_by_the_new_fields() -> None
         "checkpoint_layout": "monolith",
         "video_vae_path": None,
         "audio_vae_path": None,
+        # Added with the flag-gated text connector: the packed text-encoder file a SPLIT 2.5 pack
+        # keeps its text projections in. Listed here at its all-default None for the same reason as
+        # the three above — a '2.3' config gains the key and nothing else.
+        "text_encoder_projections_path": None,
     }
 
 

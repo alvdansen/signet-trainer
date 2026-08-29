@@ -535,6 +535,22 @@ class Ltx25Config(_Base):
         "model_id with no override, and this design moves that failure off a metered "
         "container. Refused (must stay None) when checkpoint_layout == 'monolith'.",
     )
+    text_encoder_projections_path: str | None = Field(
+        default=None,
+        description="Split layout ONLY, and read ONLY when training.apply_text_connector is true: "
+        "the PACKED text-encoder .safetensors under WEIGHTS_DIR that carries the LTX-2.5 text "
+        "projections (upstream ships them as "
+        "text_encoders/gemma4-12b-with-proj-ltx-2.5-bf16.safetensors). A split pack keeps those "
+        "weights OUT of the transformer file, so ltx_trainer.model_loader.embedding_weight_paths "
+        "must be handed the pair (transformer, packed-text-encoder) — and it REFUSES to guess: "
+        "given a split transformer and a Gemma ROOT DIRECTORY it raises "
+        "(model_loader.py:107-114). Leave this None when model.text_encoder_id ALREADY names that "
+        "packed .safetensors (the shape the live 2.5 configs use) — the pair is then derived from "
+        "it directly, exactly as upstream does. Set it only when model.text_encoder_id names a "
+        "Gemma root DIRECTORY, which upstream still wants as gemma_model_path for the "
+        "hidden_size / num_hidden_layers read. Refused (must stay None) when checkpoint_layout == "
+        "'monolith': a monolith carries its projections with the transformer.",
+    )
     audio_vae_path: str | None = Field(
         default=None,
         description="Split layout ONLY, and a2v-on-2.5 is OUT OF SCOPE for Stage 1 — this field "
@@ -1456,6 +1472,28 @@ class TrainingConfig(_Base):
         "2026-08-11 operator rulings forbid disturbing the three finished 12k-step baselines. "
         "Refused under model.family == 'qwen_edit', whose step path never consumes a "
         "std-bearing schedule (see SignetConfig._cross_field_checks).",
+    )
+    # The LTX text-embedding connector at train time. Upstream caches PRE-connector Gemma features
+    # (process_captions.py v1.2.0:331-341, same at signet's 2.3 pin d6053703:322-330) and applies
+    # the connector INSIDE the training step (trainer.py:367-386) before the strategy runs. signet's
+    # LTX train path never called it, so every LTX LoRA signet has trained — 2.3 and 2.5, hero run
+    # included — saw pre-connector, LEFT-padded features. default=False keeps that behaviour EXACTLY
+    # (byte-identical: train/step.py's connector branch is skipped entirely), because flipping it
+    # mid-chain would break continuity with adapters already trained and with the samplers that
+    # match them. The reverse guard in SignetConfig._cross_field_checks refuses True off family
+    # 'ltx' (lean field-split — no silently-ignored config).
+    apply_text_connector: bool = Field(
+        default=False,
+        description="[LTX only] Apply the text-embedding connector to the cached Gemma features at "
+        "TRAIN time, once per batch, before the conditioning strategy — mirroring upstream "
+        "ltx_trainer/trainer.py::_training_step (:367-386). False (the default) REPRODUCES THE "
+        "HISTORICAL signet behaviour: the pre-connector cached features reach the transformer "
+        "unchanged, which is what every signet LTX adapter to date was trained on, and what its "
+        "sampler must therefore match. True MATCHES UPSTREAM TRAINING: the frozen connector from "
+        "the checkpoint is applied and the context is re-ordered to RIGHT padding "
+        "(embeddings_processor.py:23-38). Changing this changes what the adapter learns — pick it "
+        "before a fresh round, never inside a chained one. Refused under model.family != 'ltx' "
+        "(see SignetConfig._cross_field_checks).",
     )
     scheduler: str = Field(default="cosine_with_min_lr")
     min_lr_ratio: float = Field(default=0.01, ge=0.0, le=1.0, description="flimmer template (source 0.1).")
@@ -3083,6 +3121,43 @@ class SignetConfig(_Base):
                 "with no override (LTX25_UPSTREAM_DIFF.md §C). Set ltx25.video_vae_path or "
                 "checkpoint_layout: monolith."
             )
+        # LTX-2.5 — the text connector's PROJECTIONS source on a split pack. Same fail-fast shape
+        # as the video_vae_path guard above and for the same reason: upstream's
+        # embedding_weight_paths REFUSES to guess (model_loader.py:107-114 raises when handed a
+        # split transformer plus a Gemma root DIRECTORY, because the projections live in the packed
+        # text-encoder file). Without this the flag would die at the connector build — AFTER the 22B
+        # transformer load, on the metered A100, post-approval. Only checked when the flag is on:
+        # with it off nothing reads these weights, and every existing config stays valid.
+        if (
+            self.training.apply_text_connector
+            and self.model.ltx_generation == "2.5"
+            and self.ltx25.checkpoint_layout == "split"
+            and self.ltx25.text_encoder_projections_path is None
+            and not str(self.model.text_encoder_id or "").endswith(".safetensors")
+        ):
+            raise ValueError(
+                "training.apply_text_connector is True on a SPLIT LTX-2.5 pack, but neither "
+                f"model.text_encoder_id ({self.model.text_encoder_id!r}) names a packed "
+                ".safetensors nor is ltx25.text_encoder_projections_path set. A split pack keeps "
+                "the text projections in the packed text-encoder file (upstream ships "
+                "text_encoders/gemma4-12b-with-proj-ltx-2.5-bf16.safetensors), and "
+                "ltx_trainer.model_loader.embedding_weight_paths raises rather than guess when "
+                "given a split transformer and a Gemma root directory (model_loader.py:107-114). "
+                "Point model.text_encoder_id at the packed .safetensors, or set "
+                "ltx25.text_encoder_projections_path to it and keep the root dir as the encoder id."
+            )
+        # A monolith needs no override — its projections ride with the transformer, so a value here
+        # would be a knob nothing reads (same discipline as video_vae_path's monolith refusal).
+        if (
+            self.ltx25.checkpoint_layout == "monolith"
+            and self.ltx25.text_encoder_projections_path is not None
+        ):
+            raise ValueError(
+                "ltx25.text_encoder_projections_path is set while ltx25.checkpoint_layout is "
+                "'monolith': a monolithic checkpoint carries its text projections with the "
+                "transformer, so embedding_weight_paths reads them from model_id alone and this "
+                "value would never be used. Remove it or set checkpoint_layout: split."
+            )
         # LTX-2.5 Stage 1 — in-loop sampling refusal (issue #53 D1 deferred to Stage 2). A
         # config-load-time refusal, not just an entrypoint gap, because validation.in_loop_sampling
         # is read purely from config with no separate CLI mode.
@@ -3223,6 +3298,19 @@ class SignetConfig(_Base):
                 "ai-toolkit's discrete uniform grid (train/qwen_edit_step.py), NOT from "
                 "FlowMatchingSchedule, so this value would be silently ignored. Remove it (leave at "
                 "1.0) or set a family whose step path consumes it ('h3' or the LTX default)."
+            )
+        # The text-connector reverse guard (same shape as timestep_std's above): the connector is an
+        # LTX/Gemma object loaded out of an LTX checkpoint and applied by train/step.py's LTX
+        # forward driver. h3 and qwen_edit inject their own step_fn and never route through it; wan
+        # is a musubi RUNNER family whose text path signet does not own at all. A True value under
+        # any of them would be silently ignored — the #20 defect class — so it dies at config load.
+        if self.model.family != "ltx" and self.training.apply_text_connector:
+            raise ValueError(
+                f"training.apply_text_connector is True while model.family is "
+                f"{self.model.family!r}: the LTX text-embedding connector is applied by the LTX "
+                "forward driver only (train/step.py's training_step); that family injects its own "
+                "step_fn and would silently ignore this flag. Remove it (leave at false) or set "
+                "model.family: ltx."
             )
         # The family-only MODEL IDS (they live on ModelConfig — they are model IDs, not recipe
         # knobs — but are just as silently ignored under a family that reads none of them). This ran
