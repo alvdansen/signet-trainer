@@ -31,6 +31,13 @@ ARM_MAX_RETRIES: dict[str, int] = {
     "qwen_edit_preprocess": 0,
     "qwen_edit_train": 10,  # same resumable-round contract as train / h3_train.
     "qwen_edit_sample": 0,  # deliberately no retries — same shape as h3_sample minus the retries.
+    # LTX-2.5 (issue #53 Stage 1) has its OWN two arms on the v1.2.0-pinned image — they are not
+    # the 2.3 `preprocess`/`train` functions and do not share their decorators (issue #85: before
+    # this, a 2.5 dispatch priced the 2.3 arms). Same budgets, same reasons: the encode is one
+    # container life, the train arm carries Modal's server ceiling because the round is resumable
+    # in-dir from the latest committed checkpoint.
+    "ltx25_preprocess": 0,
+    "ltx25_train": 10,
     # wan_train carries NO retries, DELIBERATELY (fns.py's own decorator comment): musubi's resume
     # semantics are unverified here, so a retry over an unverified resume is not a safety feature.
     "wan_train": 0,
@@ -40,8 +47,8 @@ ARM_MAX_RETRIES: dict[str, int] = {
 }
 
 
-def resolve_arm(mode: str, family: str) -> str:
-    """The ``@app.function`` NAME the entrypoint dispatches for ``(mode, family)``.
+def resolve_arm(mode: str, family: str, ltx_generation: str = "2.3") -> str:
+    """The ``@app.function`` NAME the entrypoint dispatches for ``(mode, family, ltx_generation)``.
 
     Mirrors the entrypoint's dispatch ladder exactly: ``fuse`` / ``restore`` / ``backup`` route to
     their single CPU arm regardless of family; the ``wan`` family serves exactly ONE dispatch arm
@@ -50,6 +57,16 @@ def resolve_arm(mode: str, family: str) -> str:
     ``qwen_edit`` each get their own ``sample``/``preprocess``/``train`` arm; ``ltx`` (the default
     family) falls through to the bare arm name. ``train`` is the default mode, matching the
     entrypoint's trailing ``else`` arm.
+
+    ``ltx_generation`` (issue #85) is the ONE non-family discriminator, mirroring the entrypoint's
+    own dispatch: family stays ``"ltx"`` across both generations, so the 2.5 arms
+    (``ltx25_preprocess`` / ``ltx25_train`` — separate ``@app.function`` objects on the v1.2.0
+    image, with their own decorators) are keyed on the generation instead. It DEFAULTS to ``"2.3"``
+    so every existing call site resolves exactly as before. ``sample`` on 2.5 deliberately falls
+    through to the 2.3 ``"sample"`` arm: there is no ``ltx25_sample`` function, and the mode is
+    refused pre-dispatch by ``config/mode_gate.py:96-101`` — but the cost print runs BEFORE that
+    refusal and still needs a priceable answer, the same reason the wan branch above answers for
+    modes it never dispatches.
     """
     if mode == "fuse":
         return "fuse"
@@ -62,6 +79,13 @@ def resolve_arm(mode: str, family: str) -> str:
         # is refused before any spawn, but the cost print above that refusal still needs a priceable
         # arm to resolve, so every wan mode maps to the one arm this family ever dispatches.
         return "wan_train"
+    if family == "ltx" and ltx_generation == "2.5":
+        # The 2.5 arms, keyed on the generation rather than the family (see the docstring).
+        # `sample` falls through to the shared 2.3 arm name below — refused pre-dispatch anyway.
+        if mode == "preprocess":
+            return "ltx25_preprocess"
+        if mode != "sample":
+            return "ltx25_train"
     if mode in ("sample", "preprocess"):
         if family == "h3":
             return f"h3_{mode}"

@@ -1394,7 +1394,12 @@ def main(config: str, approve: bool = False, mode: str = "train") -> None:
     # The guardrail, the printed line and the harness ledger (training-run SKILL projected_usd) all
     # carry the worst-case ceiling now. CPU arms (fuse/restore/backup_sync) carry no retries today
     # (lives resolves to 1), so their print is unchanged in value — only in provenance.
-    lives = ARM_MAX_RETRIES[resolve_arm(mode, cfg.model.family)] + 1
+    # issue #85: the LTX-2.5 arms are SEPARATE @app.function objects with their own retry grants
+    # (ltx25_preprocess 0, ltx25_train 10), so the arm must be resolved with the generation too —
+    # pricing a 2.5 dispatch against the 2.3 arms mis-states the authorized container lives.
+    lives = (
+        ARM_MAX_RETRIES[resolve_arm(mode, cfg.model.family, cfg.model.ltx_generation)] + 1
+    )
     cpu_only_mode = mode in ("fuse", "restore", "backup")
     if cpu_only_mode:
         decision = guardrail_check(
@@ -1697,13 +1702,17 @@ def main(config: str, approve: bool = False, mode: str = "train") -> None:
         # ltx_generation instead of family.
         from signet_trainer.modal.fns import ltx25_preprocess
 
-        if cfg.conditioning.mode not in ("none", "single_frame", "multi_frame"):
+        # Stage 1.5 lifts the ic_lora half of this refusal: ltx25_preprocess now encodes one
+        # reference-latent dir per ORDERED slot. inpaint and audio_to_video stay refused — the fn
+        # still takes no mask or audio encode params at all (skip_audio=True is passed explicitly,
+        # and there is no ltx25 mask-encode path).
+        if cfg.conditioning.mode in ("inpaint", "audio_to_video"):
             raise SystemExit(
-                f"[signet-entrypoint] conditioning.mode={cfg.conditioning.mode!r} is out of "
-                "Stage-1 scope for LTX-2.5 (issue #53 §9 — ic_lora/inpaint/audio_to_video-on-2.5 "
-                "are not implemented by this PR; ltx25_preprocess takes no reference/mask/audio "
-                "encode params at all). Set model.ltx_generation: '2.3' for that conditioning "
-                "mode, or file an issue for Stage 2+. Aborting pre-approval, no dispatch."
+                f"[signet-entrypoint] conditioning.mode={cfg.conditioning.mode!r} is out of scope "
+                "for LTX-2.5 (issue #53 §9 — inpaint/audio_to_video-on-2.5 are not implemented; "
+                "ltx25_preprocess takes no mask or audio encode params at all). Set "
+                "model.ltx_generation: '2.3' for that conditioning mode, or file an issue for "
+                "Stage 2+. Aborting pre-approval, no dispatch."
             )
         ltx25_preprocess_timeout_s = int(cfg.modal.est_hours * cfg.modal.timeout_margin * 3600)
         print(
@@ -1721,6 +1730,14 @@ def main(config: str, approve: bool = False, mode: str = "train") -> None:
             video_vae_path=cfg.ltx25.video_vae_path,
             audio_vae_path=cfg.ltx25.audio_vae_path,
             overwrite=cfg.data.preprocess_overwrite,
+            # ORDERED multi-reference (Stage 1.5). None when conditioning.references is unset,
+            # which keeps every Stage-1 dispatch byte-identical. Sent as (column, frames) pairs:
+            # the slot -> latents-dir mapping is fixed BY INDEX container-side, never threaded.
+            references=(
+                [(slot.column, slot.frames) for slot in cfg.conditioning.references]
+                if cfg.conditioning.references
+                else None
+            ),
         )
         _watch_dispatch(
             fc,
