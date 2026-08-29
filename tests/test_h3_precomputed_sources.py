@@ -90,10 +90,16 @@ def _build_cache(root: Path, rel: str = "a/b.pt") -> None:
 # ------------------------------------------------------------------------------------------------
 
 
-def test_allowlist_contains_exactly_the_four_video_latent_sources() -> None:
+def test_allowlist_contains_exactly_the_video_latent_sources() -> None:
+    """EXHAUSTIVE pin. Widened by LTX-2.5 Stage 1.5 with the ordered reference slots 2 and 3 --
+    same video-VAE ``{"latents": [C,F,H,W], ...}`` payload as slot 1, produced by the SAME upstream
+    ``compute_latents`` call with a different ``video_column``/output dir, so the existing
+    normalization is correct for them. Nothing else moved."""
     assert _VIDEO_LATENT_SOURCE_DIRS == {
         "latents",
         "reference_latents",
+        "reference_latents_2",
+        "reference_latents_3",
         "h3_latents",
         "h3_reference_latents",
     }

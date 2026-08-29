@@ -91,8 +91,20 @@ DEFAULT_DATA_SOURCES: dict[str, str] = {
 #: CONTAINS "latent" but carries AUDIO-VAE latents with no ``"latents"`` key) and ``h3_conditions``
 #: holds text embeddings — routing either through ``_normalize_video_latents`` would raise, so
 #: NEITHER is allowlisted. Proof: ``tests/test_h3_precomputed_sources.py``.
+#: LTX-2.5 Stage 1.5 adds the ORDERED reference slots ``reference_latents_2`` / ``_3`` (slot 1
+#: keeps the legacy ``reference_latents`` name). Both carry VIDEO-VAE latents of the same
+#: ``{"latents": [C,F,H,W], ...}`` dict shape as slot 1 -- they are produced by the SAME upstream
+#: ``process_videos.compute_latents`` call, only with a different ``video_column`` and output dir --
+#: so the existing normalization is correct for them and they belong in this allowlist.
 _VIDEO_LATENT_SOURCE_DIRS: frozenset[str] = frozenset(
-    {"latents", "reference_latents", "h3_latents", "h3_reference_latents"}
+    {
+        "latents",
+        "reference_latents",
+        "reference_latents_2",
+        "reference_latents_3",
+        "h3_latents",
+        "h3_reference_latents",
+    }
 )
 
 

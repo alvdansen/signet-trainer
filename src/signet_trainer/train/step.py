@@ -145,6 +145,11 @@ def training_step(
     first_frame_conditioning_p: float = 0.0,
     first_frame_conditioning_strength: float = 1.0,
     reference_downscale_factor: int = 1,
+    # The ordered IC-LoRA reference-latent source dirs. The literal default is
+    # ``conditioning.strategy.REFERENCE_LATENT_DIRS[0]`` spelled out rather than imported, because
+    # this module's contract is "module-load imports are torch + stdlib only" (see the module
+    # docstring); tests/test_ic_lora_multi_reference.py welds the literal to that constant.
+    reference_sources: tuple[str, ...] = ("reference_latents",),
     inpaint_mask_probability: float = 1.0,
 ) -> torch.Tensor:
     """One LTX-2.3 flow-matching training step — the thin strategy-routed forward driver (05-04/06-05).
@@ -154,10 +159,11 @@ def training_step(
     The objective math lives IN the selected strategy. With ``conditioning_mode="none"`` (the loop
     default) the returned loss is byte-equivalent to the Phase-3-validated velocity loss.
 
-      * ``"ic_lora"`` → ``ICLoraStrategy`` (Plan 07-01): concatenates a clean reference-latent
-        prefix to the noised target (doubled sequence + doubled RoPE positions) and computes the
-        loss only on the target slice. ``reference_downscale_factor`` scales the reference position
-        axes (inert at the default 1, D-7-REF11).
+      * ``"ic_lora"`` → ``ICLoraStrategy`` (Plan 07-01): concatenates one clean reference-latent
+        prefix PER ORDERED SLOT to the noised target (extended sequence + per-block RoPE positions)
+        and computes the loss only on the target slice. ``reference_downscale_factor`` scales the
+        reference position axes (inert at the default 1, D-7-REF11); ``reference_sources`` names
+        the slots in order (single-slot default == the 2.3 behaviour).
       * ``"inpaint"`` → ``InpaintStrategy`` (Phase 9 gates): per-token spatial denoise mask
         (prior-project flexible/mask semantics) — mask-KEEP tokens clean at timestep 0 + out of loss,
         mask-GENERATE tokens noised + in loss; ``inpaint_mask_probability`` is the per-sample
@@ -187,6 +193,9 @@ def training_step(
         first_frame_conditioning_strength: RESERVED (Phase 6); inert on the hard-clean single path.
         reference_downscale_factor: IC-LoRA (ic_lora) only — RoPE height/width scale for the reference
             positions when the reference is a downscaled view of the target; inert at 1 (D-7-REF11).
+        reference_sources: IC-LoRA (ic_lora) only — the ORDERED reference-latent source dirs, one
+            per slot (LTX-2.5 Stage 1.5). The default ``("reference_latents",)`` is the single-slot
+            2.3 behaviour exactly, so every existing caller is byte-identical.
         inpaint_mask_probability: inpaint only — P(apply the sample's spatial mask) per sample
             ([canonical] upstream flexible.py MaskConditionConfig.probability; [precedent] the
             prior project trains at 1.0). Unselected samples train as plain full-frame t2v.
@@ -210,6 +219,7 @@ def training_step(
             schedule=schedule,
             first_frame_conditioning_p=first_frame_conditioning_p,
             reference_downscale_factor=reference_downscale_factor,
+            reference_sources=reference_sources,
             device=device,
             dtype=dtype,
             fps=fps,

@@ -36,6 +36,8 @@ from pathlib import PurePosixPath, PureWindowsPath
 # Single home for the seq-len math (Plan 01-01). Re-export, do not duplicate.
 from signet_trainer.conditioning.strategy import (
     HEIGHT_SCALE,
+    MAX_REFERENCE_SLOTS,
+    REFERENCE_LATENT_DIRS,
     TIME_SCALE,
     WIDTH_SCALE,
     compute_seq_len,
@@ -128,6 +130,12 @@ __all__ = [
     "H3_LORA_TARGET_REGEX",
     "H3_VISUAL_CONDITION_PIN",
     "compute_seq_len",
+    # --- LTX-2.5 Stage 1.5 ordered multi-reference (re-exported from conditioning.strategy, the
+    #     single home; do NOT re-spell the dir names here) ---------------------------------------
+    "MAX_REFERENCE_SLOTS",
+    "REFERENCE_LATENT_DIRS",
+    "UPSTREAM_DATASET_ROLE_COLUMNS",
+    "validate_reference_slot_column",
     # --- MiniMax-H3 (Phase 10, H3-04) -------------------------------------------------------
     "validate_h3_frames",
     "validate_h3_resolution_bucket",
@@ -403,6 +411,80 @@ def validate_conditioning_mode(mode: str) -> str:
             f"for frozen-audio-driven video generation)."
         )
     return mode
+
+
+#: The dataset column names upstream ``process_dataset.py`` already OWNS at
+#: ``Lightricks/LTX-2@v1.2.0`` (= ``d151147``): the ``_KNOWN_ROLES`` set plus the two
+#: ``_LEGACY_ALIASES`` keys, transcribed as a LITERAL from
+#: ``packages/ltx-trainer/scripts/process_dataset.py:51-52``:
+#:
+#:     _KNOWN_ROLES = {"video", "audio", "reference_video", "reference_audio",
+#:                     "video_mask", "audio_mask", "caption"}
+#:     _LEGACY_ALIASES = {"media_path": "video", "ref_media_path": "reference_video"}
+#:
+#: A reference SLOT column must never be one of these. Two independent reasons, both of which
+#: burn a metered gate rather than failing loud:
+#:
+#:  1. ``preprocess_dataset`` auto-detects roles from the column names and encodes anything it
+#:     recognises ITSELF. A slot named ``reference_video`` would be encoded a SECOND time by the
+#:     canonical pass at ``compute_scaled_resolution_buckets(resolution_buckets,
+#:     reference_downscale_factor, ...)`` — at factor 1 that is the TARGET bucket list, same F. A
+#:     1-frame PNG reference against a 25-frame bucket then hits
+#:     ``MediaDataset._get_resolution_bucket_for_item`` -> ``[b for b in buckets if b[0] <= 1]``
+#:     -> empty -> ``ValueError("No resolution buckets have <= 1 frames")``
+#:     (``process_videos.py:325-327``) inside a DataLoader worker, on a metered A100, AFTER the
+#:     approval gate.
+#:  2. ``reference_video_2`` / ``_3``-shaped columns are NOT in ``_KNOWN_ROLES`` and are silently
+#:     IGNORED by the canonical pass — a slot that looks like it rides the convention but does not.
+#:
+#: So NO slot rides the convention: every slot is encoded by an EXPLICIT per-slot
+#: ``compute_latents`` call (``prep/ltx25_reference_encode.py``), and a slot column inside this set
+#: is refused at config load, before any container.
+UPSTREAM_DATASET_ROLE_COLUMNS: frozenset[str] = frozenset(
+    {
+        "video",
+        "audio",
+        "reference_video",
+        "reference_audio",
+        "video_mask",
+        "audio_mask",
+        "caption",
+        "media_path",
+        "ref_media_path",
+    }
+)
+
+
+def validate_reference_slot_column(column: str) -> str:
+    """Reject an ordered-reference slot column that upstream's own role detection already owns.
+
+    Fail-fast at config load (CPU, pre-approval, pre-container) with a message that names the
+    offending column, the upstream file:line the literal is transcribed from, and the two failure
+    modes (double-encode at the wrong bucket / silent ignore) — see
+    ``UPSTREAM_DATASET_ROLE_COLUMNS``. Returns the value unchanged on success so it plugs straight
+    into a Pydantic ``field_validator``.
+    """
+    if not column or not column.strip():
+        raise ValueError(
+            "conditioning.references[].column must be a non-empty metadata.jsonl column name."
+        )
+    if column in UPSTREAM_DATASET_ROLE_COLUMNS:
+        allowed_note = ", ".join(repr(c) for c in sorted(UPSTREAM_DATASET_ROLE_COLUMNS))
+        raise ValueError(
+            f"conditioning.references[].column {column!r} is one of upstream's OWN dataset role / "
+            f"legacy-alias column names ({{{allowed_note}}}, transcribed from "
+            f"Lightricks/LTX-2@v1.2.0 packages/ltx-trainer/scripts/process_dataset.py:51-52). No "
+            f"reference slot may ride upstream's convention-based column detection: a "
+            f"'reference_video' slot would be encoded a SECOND time by the canonical "
+            f"preprocess_dataset pass at the TARGET bucket list (reference_downscale_factor == 1), "
+            f"and a 1-frame image reference against a 25-frame bucket then raises "
+            f"'No resolution buckets have <= 1 frames' (process_videos.py:325-327) inside a "
+            f"DataLoader worker on a metered A100, AFTER the approval gate — while a "
+            f"'reference_video_2'-shaped column is not a known role at all and is silently ignored. "
+            f"Every slot is encoded by its OWN explicit compute_latents call instead. Rename the "
+            f"column (e.g. 'ref_1', 'ref_2', 'ref_3')."
+        )
+    return column
 
 
 def validate_a2v_lora_targets(targets: Sequence[str]) -> Sequence[str]:

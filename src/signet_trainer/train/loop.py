@@ -93,6 +93,26 @@ def build_scheduler(optimizer: Any, config: Any, total_steps: int) -> Any:
 # --------------------------------------------------------------------------------------------------
 
 
+def reference_sources_for(conditioning: Any) -> tuple[str, ...]:
+    """The ORDERED reference-latent source dirs a conditioning block implies (LTX-2.5 Stage 1.5).
+
+    ONE home for the "slot index -> dir name" rule, read by both the training-step kwargs below and
+    ``modal/fns.py``'s dataset/preflight wiring, so the loader and the strategy can never disagree
+    about which dirs a config means. ``conditioning.references is None`` (the default, and every
+    2.3 ic_lora config) yields the LEGACY single-source tuple, byte-identical to today.
+
+    The dir names come from ``conditioning.strategy.REFERENCE_LATENT_DIRS`` and are fixed BY INDEX
+    (see that constant for why they are deliberately not configurable). Imported function-locally
+    to keep this module's load-time imports torch + stdlib.
+    """
+    from signet_trainer.conditioning.strategy import REFERENCE_LATENT_DIRS  # noqa: PLC0415
+
+    references = getattr(conditioning, "references", None)
+    if not references:
+        return (REFERENCE_LATENT_DIRS[0],)
+    return tuple(REFERENCE_LATENT_DIRS[i] for i in range(len(references)))
+
+
 def build_conditioning_kwargs(conditioning: Any) -> dict[str, Any]:
     """Build the ``training_step`` conditioning kwargs from the conditioning config (Seam D, 06-05).
 
@@ -105,7 +125,11 @@ def build_conditioning_kwargs(conditioning: Any) -> dict[str, Any]:
       * ``single_frame`` carries the first-frame p;
       * ``inpaint`` carries ``inpaint_mask_probability`` (the per-sample mask-apply Bernoulli gate;
         [precedent] prior-project mask prob 1.0 — the schema default);
-      * ``ic_lora`` carries ``reference_downscale_factor`` (the RoPE reference-position scale; CR-01).
+      * ``ic_lora`` carries ``reference_downscale_factor`` (the RoPE reference-position scale; CR-01)
+        and ``reference_sources`` (the ORDERED reference-latent dirs, one per slot — LTX-2.5 Stage
+        1.5). Without the second, ``conditioning.references`` would reach ``PrecomputedDataset``
+        (which loads every slot) but NOT ``training_step``, and the strategy would read slot 1 only
+        while the loader paid for three — a silently single-referenced run behind a 3-slot config.
         It deliberately does NOT thread ``first_frame_conditioning_p`` — its schema default (1.0)
         would silently flip ic_lora training to always-condition-first-frame, whereas the strategy's
         ic_lora default is 0.0 (the reference prefix already supplies the conditioning). The schema
@@ -121,6 +145,7 @@ def build_conditioning_kwargs(conditioning: Any) -> dict[str, Any]:
         kwargs["first_frame_conditioning_p"] = c.first_frame_conditioning_p
     elif c.mode == "ic_lora":
         kwargs["reference_downscale_factor"] = c.reference_downscale_factor
+        kwargs["reference_sources"] = reference_sources_for(c)
     elif c.mode == "inpaint":
         kwargs["inpaint_mask_probability"] = c.inpaint_mask_probability
     return kwargs

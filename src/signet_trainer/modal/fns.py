@@ -54,6 +54,16 @@ _PRECOMPUTED_SOURCE_OUTPUT_KEYS: dict[str, str] = {
     "latents": "latent_conditions",
     "conditions": "text_conditions",
     "reference_latents": "ref_latent_conditions",
+    # LTX-2.5 Stage 1.5 ORDERED multi-reference: slots 2 and 3. The dir names are fixed BY INDEX
+    # (conditioning/strategy.py::REFERENCE_LATENT_DIRS) and the keys are the parallel entries of
+    # REFERENCE_BATCH_KEYS -- this dict must stay an ``ast.literal_eval``-able LITERAL
+    # (tests/test_h3_preprocess_wiring.py parses it without importing this module), which is
+    # precisely why a per-slot configurable ``latents_dir`` was refused at the schema instead.
+    # Registered exactly like ``reference_latents``: paired by rel path, video-VAE latents of the
+    # same ``{"latents": [C,F,H,W], ...}`` dict shape, so BOTH are also in
+    # ``data/precomputed.py::_VIDEO_LATENT_SOURCE_DIRS``.
+    "reference_latents_2": "ref_latent_conditions_2",
+    "reference_latents_3": "ref_latent_conditions_3",
     # Inpaint (Phase 9, GATE-SPEC rev 2): the signet-native mask-encode source (data/mask_encode.py).
     # The dir name "video_masks" deliberately contains NO "latent" substring, so PrecomputedDataset's
     # ``"latent" in dir_name`` branch never fires — the bare float32 [F_lat, H_lat, W_lat] {0,1}
@@ -334,6 +344,7 @@ def ltx25_preprocess(
     video_vae_path: str | None = None,
     audio_vae_path: str | None = None,
     overwrite: bool = False,
+    references: list | None = None,
 ) -> str:
     """LTX-2.5 Stage 1 (issue #53) — the canonical pre-encode, running upstream's OWN v1.2.0
     ``process_dataset.py``/``process_captions.py`` (from ``/opt/LTX-25``, NOT ``/opt/LTX-2``) with
@@ -366,8 +377,21 @@ def ltx25_preprocess(
     compression differs from the ``(8, 32, 32)`` every resolution bucket was validated against is
     caught before the FIRST bucket is encoded, not merely before training starts.
 
-    a2v / ic_lora reference-latent encoding are OUT OF SCOPE for Stage 1 (LTX25_STAGE1_DESIGN.md
-    §9) — unlike ``preprocess()`` this fn takes no ``with_audio``/``reference_column`` args at all.
+    a2v encoding stays OUT OF SCOPE (LTX25_STAGE1_DESIGN.md §9) — unlike ``preprocess()`` this fn
+    takes no ``with_audio`` arg at all, and ``skip_audio=True`` is passed explicitly.
+
+    ORDERED MULTI-REFERENCE (Stage 1.5). ``references`` is a list of ``(column, frames)`` pairs, one
+    per slot in order, threaded from ``conditioning.references`` by the entrypoint; ``None`` (the
+    default) leaves this function byte-identical to Stage 1. NO slot rides upstream's
+    convention-based column detection — ``config/schema.py`` refuses a slot column inside upstream's
+    own role/alias set, so the canonical ``preprocess_dataset`` call above never sees a reference
+    role — and each slot is instead encoded by its OWN ``process_videos.compute_latents`` call at
+    its OWN bucket geometry, inside ``free_gpu_memory_context()`` (every call reloads the VAE, as
+    upstream's own reference pass does at ``process_dataset.py:186``). The loop, the load-bearing
+    ``main_media_column`` kwarg and the per-slot ``.pt`` count refusal live in the PURE module
+    ``prep/ltx25_reference_encode.py`` so they are provable on CPU with a stub callable; this
+    function only wires it. Order: canonical encode -> per-slot encodes -> ``write_provenance``
+    (which now records the slot list) -> ``dataset_vol.commit()``.
 
     HONESTY (D3 open): this runs the SAME canonical script ``preprocess()`` does, against a NEW
     pin (``LTX25_COMMIT_SHA``) — it has not been exercised against a real LTX-2.5/Gemma-4
@@ -378,13 +402,29 @@ def ltx25_preprocess(
         write_provenance,
     )
     from signet_trainer.models.ltx25_loader import assert_ltx25_vae_compression  # noqa: PLC0415
+    from signet_trainer.prep.ltx25_reference_encode import (  # noqa: PLC0415
+        assert_no_upstream_reference_roles,
+        encode_reference_slots,
+        reference_slot_records,
+    )
 
     checkpoint_path = str(WEIGHTS_DIR / model_id)
     text_encoder_path = str(WEIGHTS_DIR / gemma_root)
 
+    # Normalize the threaded slot list ONCE, here, into the canonical provenance record shape: the
+    # mixed-cache check below and write_provenance further down must compare/record the SAME value
+    # or a re-encode into its own output would refuse itself.
+    reference_slots = (
+        [(str(column), int(frames)) for column, frames in references] if references else None
+    )
+    reference_records = reference_slot_records(reference_slots)
+
     # Mixed-cache refusal FIRST — before any GPU work, before the VAE check, before the encode.
     assert_output_dir_ready_for_ltx25_encode(
-        output_dir, gemma_root=gemma_root, overwrite=overwrite
+        output_dir,
+        gemma_root=gemma_root,
+        overwrite=overwrite,
+        references=reference_records,
     )
 
     assert_ltx25_vae_compression(checkpoint_path, video_vae_path)
@@ -395,7 +435,40 @@ def ltx25_preprocess(
     # by BARE name, so its scripts/ dir must be on sys.path before the import. /opt/LTX-25, NOT
     # /opt/LTX-2 — the v1.2.0 checkout this image built (delta 1).
     sys.path.insert(0, "/opt/LTX-25/packages/ltx-trainer/scripts")
-    from process_dataset import preprocess_dataset  # noqa: PLC0415
+    from process_dataset import (  # noqa: PLC0415
+        _resolve_columns,
+        detect_dataset_columns,
+        preprocess_dataset,
+    )
+
+    # ── ORDERED MULTI-REFERENCE (Stage 1.5): resolve the dataset's roles ONCE, BEFORE the canonical
+    # pass. Two things depend on it and both must happen before any encode:
+    #
+    #   (a) the REFUSAL. metadata.jsonl may carry a reference ROLE column that is not a slot; the
+    #       canonical pass would encode it into <root>/reference_latents/ -- slot 1's own dir -- and
+    #       slot 1's encode would then skip those files (overwrite=False), the count guard would
+    #       pass on equal counts, and provenance would stamp slot 1's column over another column's
+    #       latents. Silent for the F=1 image targets this feature exists for.
+    #   (b) main_media_column for the per-slot encodes. Resolved by upstream's OWN resolver rather
+    #       than assumed: this fn passes video_column="media_path" to preprocess_dataset, but at
+    #       v1.2.0 that override applies only if the column exists (process_dataset.py:306) while a
+    #       "video" column resolves by convention (:301-304) -- so the name the .pt files are keyed
+    #       on is whichever of the two the dataset actually carries, and guessing wrong un-pairs
+    #       every sample.
+    dataset_roles: dict[str, str] = {}
+    if reference_slots:
+        dataset_roles = _resolve_columns(
+            detect_dataset_columns(metadata_path), "media_path", "caption"
+        )
+        assert_no_upstream_reference_roles(dataset_roles)
+        if "video" not in dataset_roles:
+            raise RuntimeError(
+                f"[ltx25_preprocess] {metadata_path} carries no resolvable VIDEO column "
+                f"(upstream _resolve_columns saw roles {sorted(dataset_roles)}), so the per-slot "
+                "reference encodes have no main_media_column to key their .pt names on — every "
+                "slot would be named after its own reference file and PrecomputedDataset's "
+                "rel-path pairing would drop every sample. Add a 'video' or 'media_path' column."
+            )
 
     preprocess_dataset(
         dataset_file=metadata_path,
@@ -413,7 +486,10 @@ def ltx25_preprocess(
         # [v1.2.0 verified] with_audio/reference_column were REMOVED upstream: audio is now
         # skip_audio (auto-detects audio columns when False — pass True or an audio-bearing
         # dataset silently encodes audio) and references are convention-based column detection.
-        # a2v / ic_lora on 2.5 stay out of scope (§9), hence skip_audio=True.
+        # a2v on 2.5 stays out of scope (§9), hence skip_audio=True. Ordered references (Stage 1.5)
+        # are encoded BELOW by explicit per-slot calls and deliberately NOT by this pass: the schema
+        # refuses any slot column inside upstream's role/alias set, so this call cannot see a
+        # reference role and reference_downscale_factor stays inert at 1 for it.
         skip_audio=True,
         overwrite=overwrite,
         reference_downscale_factor=1,
@@ -423,9 +499,39 @@ def ltx25_preprocess(
         audio_vae_path=audio_vae_path,
     )
 
+    # ── ORDERED MULTI-REFERENCE (Stage 1.5): one explicit upstream encode per slot ──────────────
+    # AFTER the canonical pass (the target latents/ it writes are what the per-slot count guard
+    # compares against) and BEFORE write_provenance (so a slot shortfall refuses without ever
+    # stamping the root as clean). The upstream callable and the GPU-memory context manager are
+    # passed IN — prep/ltx25_reference_encode.py imports neither, which is what makes the loop
+    # CPU-testable. ``dataset_roles`` was resolved and refused-on above, before the canonical pass.
+    if reference_slots:
+        from ltx_trainer.gpu_utils import free_gpu_memory_context  # noqa: PLC0415
+        from process_videos import compute_latents  # noqa: PLC0415
+
+        encode_reference_slots(
+            compute_latents,
+            metadata_path=metadata_path,
+            main_media_column=dataset_roles["video"],
+            slots=reference_slots,
+            target_buckets=[tuple(bucket) for bucket in resolution_buckets],
+            output_root=output_dir,
+            model_path=checkpoint_path,
+            video_vae_path=video_vae_path,
+            device="cuda",
+            vae_tiling=True,
+            overwrite=overwrite,
+            free_gpu_memory_context=free_gpu_memory_context,
+        )
+
     # Pitfall 3 commit-or-vanish, applied to write_provenance TOO (refuter MUST-CHANGE, HIGH):
     # write BEFORE dataset_vol.commit(), never after — see write_provenance's own docstring.
-    write_provenance(output_dir, ltx_generation="2.5", gemma_root=gemma_root)
+    write_provenance(
+        output_dir,
+        ltx_generation="2.5",
+        gemma_root=gemma_root,
+        references=reference_records,
+    )
 
     dataset_vol.commit()
 
@@ -1084,6 +1190,13 @@ def ltx25_train(config_yaml: str) -> None:
          is an ACKNOWLEDGED Stage-1 coverage gap: the adapter-roundtrip proof (checks #5/#6) and
          the forward-pass smoke (check #4) have NO 2.5 replacement in Stage 1. LoRA is injected
          directly below instead of reusing a gate-built adapter.
+      3.5 **ORDERED MULTI-REFERENCE (Stage 1.5).** ``conditioning.mode: ic_lora`` is now IN scope
+         on this arm: the dataset is built with one source per ordered slot (the list the
+         STRATEGY declares, mirroring ``train()``'s own ic_lora branch at fns.py:815-863), each
+         slot is preflighted spatially against the target on one probe sample, and
+         ``assert_cache_provenance`` compares the cache's recorded slot list against this
+         config's. ``inpaint``/``audio_to_video`` remain refused.
+
       3. **No in-loop validation sampling.** Refused twice already before this function is ever
          reached: at config load (``validation.in_loop_sampling`` guard, ``SignetConfig.
          _cross_field_checks``) and by ``load_ltx25_components`` itself (raises on
@@ -1148,21 +1261,40 @@ def ltx25_train(config_yaml: str) -> None:
             "for family=='ltx' + ltx_generation=='2.5' — reaching it otherwise means the "
             "entrypoint's dispatch condition and this guard have drifted apart."
         )
-    if config.conditioning.mode not in ("none", "single_frame", "multi_frame"):
+    # Stage 1.5 lifts the ic_lora half of this refusal (the reference prefixes now have a
+    # preprocess pass, a data source per slot and a strategy that reads them). inpaint and
+    # audio_to_video stay out of scope: neither has an ltx25 encode path at all.
+    if config.conditioning.mode in ("inpaint", "audio_to_video"):
         raise RuntimeError(
-            f"[ltx25_train] conditioning.mode={config.conditioning.mode!r} is out of Stage-1 "
-            "scope (issue #53 §9 — ic_lora/inpaint/audio_to_video-on-2.5 are not implemented by "
-            "this PR). Use ltx_generation: '2.3' for those modes, or file an issue for Stage 2+."
+            f"[ltx25_train] conditioning.mode={config.conditioning.mode!r} is out of scope for "
+            "LTX-2.5 (issue #53 §9 — inpaint/audio_to_video-on-2.5 are not implemented; "
+            "ltx25_preprocess writes neither video_masks/ nor audio_latents/). Use "
+            "ltx_generation: '2.3' for those modes, or file an issue for Stage 2+."
         )
 
     checkpoint_path = str(WEIGHTS_DIR / config.model.model_id)
     text_encoder_path = str(WEIGHTS_DIR / config.model.text_encoder_id)
 
-    # ── (2b) cache provenance — refuse a generation/Gemma-root mismatch BEFORE any GPU spend ─────
+    # ── (2b) cache provenance — refuse a generation/Gemma-root/SLOT-LIST mismatch before spend ───
+    # The slot list is compared here for the same reason the Gemma root is: an ic_lora-on-2.5 train
+    # against a Stage-1 cache (no reference latents at all), or against a cache encoded with a
+    # DIFFERENT slot order, is refused at this cheap boundary rather than surfacing as
+    # PrecomputedDataset's FileNotFoundError — or, with strict_precomputed_pairing false, as a
+    # silently shrunken corpus — after the 22B checkpoint is already resident.
+    from signet_trainer.prep.ltx25_reference_encode import (  # noqa: PLC0415
+        reference_slot_records,
+    )
+
+    _configured_slots = (
+        [(slot.column, slot.frames) for slot in config.conditioning.references]
+        if config.conditioning.references
+        else None
+    )
     assert_cache_provenance(
         config.data.preprocessed_data_root,
         configured_generation=config.model.ltx_generation,
         configured_gemma_root=config.model.text_encoder_id,
+        configured_references=reference_slot_records(_configured_slots),
     )
 
     # ── (3) the metadata-driven arch gate — record + self-consistency ONLY, before any load ──────
@@ -1213,10 +1345,70 @@ def ltx25_train(config_yaml: str) -> None:
     )
 
     # ── (6) the loop-pure dataset over the precomputed latents ────────────────────────────────────
-    dataset = PrecomputedDataset(
-        config.data.preprocessed_data_root,
-        strict=config.data.strict_precomputed_pairing,
-    )
+    # MIRRORS train()'s own ic_lora branch (fns.py:815-863) rather than re-inventing it: thread the
+    # source list the STRATEGY declares (single source of truth with train/step.py), build the
+    # N-source PrecomputedDataset, and preflight on one CPU-cheap probe sample before any sustained
+    # spend. Without this branch a `conditioning.mode: ic_lora` run on the 2.5 arm would construct
+    # the 2-source default and die with a KeyError on `ref_latent_conditions` at step 1 — post
+    # approval, on a metered A100.
+    if config.conditioning.mode == "ic_lora":
+        from signet_trainer.conditioning.ic_lora import ICLoraStrategy  # noqa: PLC0415
+        from signet_trainer.conditioning.strategy import REFERENCE_BATCH_KEYS  # noqa: PLC0415
+        from signet_trainer.dryrun.shapes import (  # noqa: PLC0415
+            assert_reference_slot_latents,
+        )
+        from signet_trainer.train.loop import reference_sources_for  # noqa: PLC0415
+
+        _reference_sources = reference_sources_for(config.conditioning)
+        _ic_strategy = ICLoraStrategy(
+            deps=None,
+            schedule=None,
+            reference_downscale_factor=config.conditioning.reference_downscale_factor,
+            reference_sources=_reference_sources,
+        )
+        data_sources = {
+            name: _PRECOMPUTED_SOURCE_OUTPUT_KEYS[name]
+            for name in _ic_strategy.get_data_sources()
+        }
+        dataset = PrecomputedDataset(
+            config.data.preprocessed_data_root,
+            data_sources=data_sources,
+            strict=config.data.strict_precomputed_pairing,
+        )
+
+        # PER-SLOT PREFLIGHT. Deliberately NOT `assert_paired_reference` (the 2.3 guard, which
+        # refuses ref_f != tgt_f): an ordered IMAGE reference against a clip target is the intended
+        # shape here, so the 2.5 check is spatial + the slot's own declared length instead.
+        _probe = dataset[0]
+        _tgt_latents = _probe["latent_conditions"]["latents"]
+        # `references` is guaranteed present here: SignetConfig refuses ic_lora on 2.5 without it
+        # (the 2.5 preprocess arm has no reference_column path, so a slot-less ic_lora run would
+        # encode no reference latents at all).
+        _slot_frames = [slot.frames for slot in config.conditioning.references]
+        for _i, _source in enumerate(_reference_sources):
+            _ref_latents = _probe[REFERENCE_BATCH_KEYS[_i]]["latents"]
+            assert_reference_slot_latents(
+                _ref_latents.shape,
+                _tgt_latents.shape,
+                frames=_slot_frames[_i],
+                downscale_factor=config.conditioning.reference_downscale_factor,
+            )
+            print(
+                f"[ltx25_train][ic_lora] slot {_i + 1} preflight PASSED — {_source}/ "
+                f"{tuple(_ref_latents.shape)} vs target {tuple(_tgt_latents.shape)} "
+                f"(declared frames={_slot_frames[_i]}, "
+                f"downscale_factor={config.conditioning.reference_downscale_factor})."
+            )
+        print(
+            f"[ltx25_train][ic_lora] {len(_reference_sources)}-reference dataset "
+            f"({list(data_sources)}) built before any sustained spend; "
+            f"strict_precomputed_pairing={config.data.strict_precomputed_pairing}."
+        )
+    else:
+        dataset = PrecomputedDataset(
+            config.data.preprocessed_data_root,
+            strict=config.data.strict_precomputed_pairing,
+        )
 
     # ── (7) checkpoint manager + chained warm-restart cold-start branch ───────────────────────────
     ckpt_manager = CheckpointManager(

@@ -544,6 +544,14 @@ _FORWARD_SITE_REGISTRY: dict[tuple[str, str, str, str | None], tuple[str, str]] 
         _NOT_A_MODEL_FORWARD,
         "the detector's PROCESSOR (image -> tensors), not the detector.",
     ),
+    ("prep/ltx25_reference_encode.py", "encode_reference_slots", "compute_latents_fn", None): (
+        _NOT_A_MODEL_FORWARD,
+        "the INJECTED upstream script driver process_videos.compute_latents — a whole pipeline "
+        "(it builds its own MediaDataset, dataloader and VAE and frees them), not an nn.Module "
+        "call this repo owns. Its encode already runs under torch.inference_mode() upstream "
+        "(process_videos.py:551,589 at v1.2.0), and signet holds no handle to wrap. Same shape as "
+        "the process_job -> runner entry below.",
+    ),
     ("prep/propagate.py", "process_job", "runner", None): (
         _NOT_A_MODEL_FORWARD,
         "a job runner callable, not a module forward.",

@@ -1,0 +1,131 @@
+# Example LTX-2.5 ORDERED MULTI-REFERENCE (IC-LoRA) run config — 2 image references, image target.
+#
+# ⚠⚠ HONESTY: like configs/ltx25_train.example.yaml this is a PLACEHOLDER shape, not a validated
+# recipe. No real LTX-2.5 checkpoint has been downloaded or read by this repo (D3 open, issue #53),
+# so the model_id / text_encoder_id filenames are illustrative and nothing here has been live-run.
+# What IS proven is the CPU path: this file loads, and `signet-dryrun` passes for BOTH
+# `--mode preprocess` and `--mode train`.
+#
+# WHAT THIS DEMONSTRATES
+# Two ORDERED reference slots concatenated as clean prefixes ahead of the noised target. The order
+# is load-bearing: every prefix sits at RoPE t=0 (signet applies no temporal offset between slots),
+# so the slots are distinguished by SEQUENCE ORDER and CONTENT alone — the adapter learns the role
+# of slot 1 vs slot 2 because the dataset fixes it. Keep the columns in the same role order in
+# every metadata.jsonl row.
+#
+# `<Picture N>`-style clauses in captions are INERT on LTX: references are latent tokens and the
+# text encoder never sees them. Caption text is not rewritten for them.
+#
+# DATASET CONTRACT (staged separately, Volume-relative under /dataset/<set>/)
+#   metadata.jsonl rows: {"media_path": ..., "ref_1": ..., "ref_2": ..., "caption": ...}
+#   media_path -> the TARGET still (PNG)      -> latents/
+#   ref_1      -> reference slot 1 (PNG)      -> reference_latents/
+#   ref_2      -> reference slot 2 (PNG)      -> reference_latents_2/
+# The slot columns are DELIBERATELY not named `reference_video`: a slot column inside upstream's own
+# role/alias set is refused at config load, because upstream would then encode it itself, at the
+# TARGET bucket list — and a 1-frame PNG against a multi-frame bucket raises "No resolution buckets
+# have <= 1 frames" inside a DataLoader worker, on a metered A100, after the approval gate.
+training_dims: [1344, 768, 1]   # W, H, F. 1344 % 32 == 0, 768 % 32 == 0, (1 - 1) % 8 == 0.
+
+model:
+  # Replace with the real LTX-2.5 checkpoint filename once downloaded under WEIGHTS_DIR (D3).
+  model_id: ltx-2.5-22b-dev.safetensors
+  # model.text_encoder_id doubles as the Gemma-4 root for a 2.5 config.
+  text_encoder_id: gemma-4-12b-it
+  ltx_generation: "2.5"         # ordered references are a 2.5-arm feature; a 2.3 config is refused.
+
+data:
+  metadata_path: /dataset/multiref/metadata.jsonl
+  preprocessed_data_root: /dataset/.precomputed_ltx25_multiref
+  num_dataloader_workers: 2
+  batch_size: 1
+  # ONE image bucket. The reference slots are encoded on the SAME canvas at their own frame count
+  # (here 1), so both slots and the target share 1344x768.
+  resolution_buckets:
+    - 1344x768x1
+  # OPT-IN, and deliberately on for a multi-reference run: with N slot dirs, a single missing
+  # reference .pt silently DROPS that sample from the corpus (PrecomputedDataset pairs by rel path
+  # and skips unpaired samples unless strict). The preprocess arm already refuses a slot-count
+  # shortfall before the Volume commit; this is the read-side belt.
+  strict_precomputed_pairing: true
+
+lora:
+  rank: 64
+  alpha: 64                    # rank == alpha -> PEFT scale 1.0 -> clean PEFT->LTX key conversion.
+  dropout: 0.0
+  # HOUSE INVARIANT: ff.net.0.proj + ff.net.2 MUST be targeted (attn-only silently under-fits).
+  target_modules:
+    - attn1.to_q
+    - attn1.to_k
+    - attn1.to_v
+    - attn1.to_out.0
+    - attn2.to_q
+    - attn2.to_k
+    - attn2.to_v
+    - attn2.to_out.0
+    - ff.net.0.proj
+    - ff.net.2
+
+training:
+  max_steps: 100
+  learning_rate: 5.0e-5
+  weight_decay: 0.01
+  optimizer: adamw8bit
+  betas: [0.9, 0.999]
+  eps: 1.0e-8
+  max_grad_norm: 1.0
+  gradient_accumulation_steps: 1
+  uniform_prob: 0.30
+  scheduler: cosine_with_min_lr
+  min_lr_ratio: 0.01
+  warmup_steps: 0
+  checkpoint_every: 200
+  mixed_precision: bf16
+  gradient_checkpointing: true
+  seed: 42
+
+offload:
+  blocks_to_swap: 0
+
+modal:
+  hourly_rate_usd: 1.64        # [ASSUMED] A100-80GB guardrail; confirm vs live Modal pricing.
+  # The gate prices the WORST-CASE authorized ceiling: rate x (est_hours x timeout_margin) x lives,
+  # and ltx25_train carries retries=10 -> 11 lives (modal/retry_policy.py, issue #85).
+  cost_guardrail_usd: 60.0
+  est_hours: 2.0
+  huggingface_secret_name: my-huggingface-secret
+  wandb_secret_name: my-wandb-secret
+
+validation:
+  # in_loop_sampling / two_stage_upscale MUST stay at their default False for ltx_generation: "2.5"
+  # (Stage 2+ scope — SignetConfig._cross_field_checks refuses True for either).
+  in_loop_sampling: false
+  interval: 250
+  prompts:
+    - "the subject in the pose of the second reference, flat colour, clean line"
+  frame_count: 1
+  guidance_scale: 3.0
+  num_samples: 1
+  seed: 42
+  width: 1344
+  height: 768
+
+conditioning:
+  mode: ic_lora
+  # The reference latents come from the paired per-slot pre-encode, NOT sampled from the target.
+  conditioning_source: paired
+  # 1:1 with the target for this first proof (D-7-REF11) — and REQUIRED to be 1 while `references`
+  # is set: nothing scales the per-slot buckets under explicit compute_latents calls, so any other
+  # value would scale the RoPE positions only.
+  reference_downscale_factor: 1
+  # ORDERED slots. Slot i encodes to reference_latents / _2 / _3 by INDEX — there is no per-slot
+  # latents_dir field, because a configurable dir name would be an unwired knob (the source ->
+  # output-key registry is a literal dict and the video-latent allowlist is a static frozenset).
+  references:
+    - column: ref_1
+      frames: 1                # an IMAGE reference: one pixel frame, one latent frame.
+    - column: ref_2
+      frames: 1
+
+seed: 42
+output_dir: outputs/ltx25_ic_lora_multiref_example
