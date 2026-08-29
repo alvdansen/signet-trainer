@@ -233,14 +233,25 @@ ltx25_gpu_image = (
     # `preprocess` uses and shares that dependency unconditionally.
     .apt_install("git", "ffmpeg")
     .pip_install("uv")
-    # [LTX25_UPSTREAM_DIFF.md §B] no mandatory torch bump — ltx-core still declares torch~=2.7,
-    # ltx-trainer torch>=2.6.0 at v1.2.0. The new torch==2.13/cu132 pin is gated behind the opt-in
-    # `natten` extra; `ltx-kernels` is excluded from the default workspace. SAME literal
-    # torch/torchvision line as gpu_image/h3_gpu_image/qwen_gpu_image — no family/generation
-    # carries a torch-version confound relative to the others.
+    # ⚠ MEASURED 2026-08-29 (first live LTX-2.5 preprocess, real split pack mounted): the gate
+    # report's "no mandatory torch bump" (LTX25_UPSTREAM_DIFF.md §B) did NOT survive contact with
+    # uv. `torch~=2.7` means >=2.7,<3, and ltx-trainer@v1.2.0's `torchcodec>=0.8.1,<1.0.0` (a
+    # torch-ABI extension) dragged the resolver to torch 2.13.0+cu129 / torchvision 0.28.0+cu129 —
+    # while `unsafe-best-match` fetched torchaudio 2.11.0+cu132 and torchcodec 0.16.0+cu132: TWO CUDA
+    # generations in one image and no CUDA-13 runtime present. The container died at import
+    # (`OSError: libcudart.so.13` from torchaudio/_torchaudio.abi3.so), on the metered A100,
+    # post-approval. Probe: scratchpad/probe_ltx25_image.py.
+    #
+    # Fix: pin the de-facto resolved quartet EXPLICITLY, all four from the ONE cu129 index (primary
+    # `--index-url`, not `--extra-index-url`, so no other index can win the wheel) BEFORE the
+    # editable installs below; every upstream floor is satisfied (torch>=2.6, torchaudio>=2.7,
+    # torchcodec>=0.8.1,<1.0, torchvision>=0.21) so the resolver leaves them alone. This image
+    # therefore no longer shares gpu_image's literal `torch~=2.7` line — that sameness was already
+    # fictional (2.13.0 was what shipped). Bump all four together, never one.
     .run_commands(
-        "uv pip install --system --index-strategy unsafe-best-match "
-        "--extra-index-url https://download.pytorch.org/whl/cu129 'torch~=2.7' 'torchvision~=0.22'"
+        "uv pip install --system --index-url https://download.pytorch.org/whl/cu129 "
+        "'torch==2.13.0+cu129' 'torchvision==0.28.0+cu129' "
+        "'torchaudio==2.11.0+cu129' 'torchcodec==0.16.0+cu129'"
     )
     .run_commands(
         "git clone https://github.com/Lightricks/LTX-2 /opt/LTX-25",

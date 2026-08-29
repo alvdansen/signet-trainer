@@ -355,18 +355,44 @@ def test_ltx25_transformers_pin_is_a_literal_version_in_upstream_window() -> Non
     assert installs or re.search(r"transformers==\{LTX25_TRANSFORMERS_VERSION\}", src)
 
 
-def test_ltx25_gpu_image_shares_the_tri_family_torch_line() -> None:
-    """Structural proof of §0/§3's "same torch line, no confound" claim: regex-extract the
-    ``torch~=``/``torchvision~=`` literal from both ``gpu_image`` and ``ltx25_gpu_image``'s
-    ``run_commands`` strings and assert they are equal."""
-    src = _APP.read_text(encoding="utf-8")
+def test_ltx25_gpu_image_pins_one_cu129_torch_quartet_from_one_index() -> None:
+    """SUPERSEDES the "shares the tri-family torch line" proof (2026-08-29, first live 2.5 run).
 
-    torch_lines = re.findall(r"'torch~=[^']+' '[^']+'", src)
-    assert len(torch_lines) >= 2, "expected at least two torch pin lines (gpu_image + ltx25_gpu_image)"
-    assert len(set(torch_lines)) == 1, (
-        f"every GPU image's torch/torchvision pin must be byte-identical (no per-family/generation "
-        f"torch confound) — found distinct pins: {set(torch_lines)}"
+    That sameness was fictional: ``torch~=2.7`` resolved to torch 2.13.0+cu129 (ltx-trainer@v1.2.0's
+    ``torchcodec>=0.8.1`` drags torch up) while ``unsafe-best-match`` fetched torchaudio 2.11.0+cu132
+    and torchcodec 0.16.0+cu132 -> ``OSError: libcudart.so.13`` at import on the metered A100. The
+    ltx25 image therefore pins the measured quartet EXPLICITLY, all ``+cu129``, from the cu129 index
+    as the PRIMARY ``--index-url`` (no other index can win a wheel), BEFORE the editable installs.
+    The three older images keep their shared ``torch~=`` line — asserted separately below so the
+    no-confound claim still holds where it was ever true.
+    """
+    src = _APP.read_text(encoding="utf-8")
+    start = src.index("ltx25_gpu_image = (")
+    # Bound the block to THIS image's expression (its closing paren), never to a neighbouring image
+    # — the older images legitimately carry the loose `torch~=` line this test forbids here.
+    end = src.index("\n)\n", start)
+    block = re.sub(r"#.*", "", src[start:end])
+
+    quartet = re.findall(r"'(torch|torchvision|torchaudio|torchcodec)==([0-9][^'+]*)\+cu129'", block)
+    assert {name for name, _ in quartet} == {"torch", "torchvision", "torchaudio", "torchcodec"}, (
+        f"ltx25_gpu_image must pin torch, torchvision, torchaudio AND torchcodec, all +cu129 — found {quartet}"
     )
+    assert "--index-url https://download.pytorch.org/whl/cu129" in block, (
+        "the quartet must come from the cu129 index as the PRIMARY --index-url (not --extra-index-url), "
+        "or unsafe-best-match can pick a cu132 wheel again"
+    )
+    assert "torch~=" not in block, "no loose torch~= pin may remain on ltx25_gpu_image (it resolved to 2.13.0)"
+    # The quartet install must precede the editable ltx-core/ltx-trainer install.
+    assert block.index("'torch==") < block.index("packages/ltx-core"), (
+        "pin the quartet BEFORE installing ltx-core/ltx-trainer, or their floors drive the resolver"
+    )
+
+    # The three older images (defined before AND after this block) still share ONE torch line — the
+    # invariant where it was ever true.
+    older = src[:start] + src[end:]
+    torch_lines = re.findall(r"'torch~=[^']+' '[^']+'", older)
+    assert len(torch_lines) >= 2, "expected the older GPU images to carry torch~= pin lines"
+    assert len(set(torch_lines)) == 1, f"older images' torch/torchvision pins diverged: {set(torch_lines)}"
 
 
 def test_ltx25_gpu_image_does_not_install_ltx_pipelines() -> None:
