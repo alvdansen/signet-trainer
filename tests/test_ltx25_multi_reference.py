@@ -250,6 +250,25 @@ def test_references_on_the_2_3_arm_are_refused(tmp_path: Path) -> None:
         )
 
 
+def test_ic_lora_on_the_2_5_arm_without_slots_is_refused(tmp_path: Path) -> None:
+    """The 2.5 preprocess arm has NO reference_column path (upstream removed the kwarg at v1.2.0),
+    so a slot-less ic_lora run would encode zero reference latents and then fail at train time on a
+    missing dir -- or pair zero samples. It dies at config load instead."""
+    text = _cfg_text(slots="    - column: ref_1").split("  references:")[0]
+    text += "output_dir: outputs/x"
+    path = tmp_path / "noslots.yaml"
+    path.write_text(text, encoding="utf-8")
+    with pytest.raises(ValueError, match="conditioning.references is unset"):
+        load_config(path)
+
+
+def test_ic_lora_on_the_2_3_arm_without_slots_still_loads() -> None:
+    """...and the 2.3 single-reference surface is untouched by that guard."""
+    cfg = load_config(_CONFIGS / "ltx23_ic_lora.example.yaml")
+    assert cfg.conditioning.mode == "ic_lora"
+    assert cfg.conditioning.references is None
+
+
 def test_legacy_reference_fields_alongside_references_are_refused() -> None:
     with pytest.raises(ValueError, match="legacy single-reference field"):
         ConditioningConfig(

@@ -452,7 +452,10 @@ def ltx25_preprocess(
         # [v1.2.0 verified] with_audio/reference_column were REMOVED upstream: audio is now
         # skip_audio (auto-detects audio columns when False — pass True or an audio-bearing
         # dataset silently encodes audio) and references are convention-based column detection.
-        # a2v / ic_lora on 2.5 stay out of scope (§9), hence skip_audio=True.
+        # a2v on 2.5 stays out of scope (§9), hence skip_audio=True. Ordered references (Stage 1.5)
+        # are encoded BELOW by explicit per-slot calls and deliberately NOT by this pass: the schema
+        # refuses any slot column inside upstream's role/alias set, so this call cannot see a
+        # reference role and reference_downscale_factor stays inert at 1 for it.
         skip_audio=True,
         overwrite=overwrite,
         reference_downscale_factor=1,
@@ -1360,11 +1363,10 @@ def ltx25_train(config_yaml: str) -> None:
         # shape here, so the 2.5 check is spatial + the slot's own declared length instead.
         _probe = dataset[0]
         _tgt_latents = _probe["latent_conditions"]["latents"]
-        _slot_frames = (
-            [slot.frames for slot in config.conditioning.references]
-            if config.conditioning.references
-            else [int(config.training_dims[2])]
-        )
+        # `references` is guaranteed present here: SignetConfig refuses ic_lora on 2.5 without it
+        # (the 2.5 preprocess arm has no reference_column path, so a slot-less ic_lora run would
+        # encode no reference latents at all).
+        _slot_frames = [slot.frames for slot in config.conditioning.references]
         for _i, _source in enumerate(_reference_sources):
             _ref_latents = _probe[REFERENCE_BATCH_KEYS[_i]]["latents"]
             assert_reference_slot_latents(

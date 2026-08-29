@@ -3125,6 +3125,27 @@ class SignetConfig(_Base):
                 f"model.ltx_generation: '2.5', or use the single-reference surface "
                 f"(conditioning.reference_column) for a 2.3 run."
             )
+        # LTX-2.5 Stage 1.5 — ic_lora ON 2.5 REQUIRES an ordered slot list. The 2.5 preprocess arm
+        # encodes reference latents ONLY from `conditioning.references`: `ltx25_preprocess` never
+        # took a `reference_column` (upstream removed that kwarg at v1.2.0 and references became
+        # convention-based detection, which no slot may ride). So `mode: ic_lora` with no slot list
+        # would pass every gate, encode NO reference latents at all, and then either die with a
+        # FileNotFoundError on reference_latents/ or — with strict_precomputed_pairing false — pair
+        # zero samples, after the approval gate. Refuse it here, where it costs nothing.
+        if (
+            self.model.ltx_generation == "2.5"
+            and self.conditioning.mode == "ic_lora"
+            and self.conditioning.references is None
+        ):
+            raise ValueError(
+                "conditioning.mode is 'ic_lora' and model.ltx_generation is '2.5' but "
+                "conditioning.references is unset: the LTX-2.5 preprocess arm encodes reference "
+                "latents ONLY from the ordered slot list (it has no reference_column path — "
+                "upstream removed that kwarg at v1.2.0), so this run would encode no reference "
+                "latents and then fail at train time on a missing reference_latents/ dir, or pair "
+                "zero samples. Declare conditioning.references (1-3 ordered slots), or use "
+                "model.ltx_generation: '2.3' for the single-reference surface."
+            )
         # LTX-2.5 Stage 1.5 — per-slot frame law against the TARGET geometry (refutation SHOULD-15).
         # signet applies NO temporal offset to reference RoPE positions (conditioning/ic_lora.py
         # builds each prefix's positions at its own latent dims, all starting at t=0); upstream
