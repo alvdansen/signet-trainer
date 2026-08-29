@@ -276,6 +276,14 @@ class ICLoraStrategy(TrainingStrategy):
         # (upstream flexible.py:642-656 shifts reference positions only for temporal_sf > 1,
         # which is NOT ported). Slots are distinguished by SEQUENCE ORDER and CONTENT only; the
         # adapter learns the order because the dataset fixes it. Documented, not 'fixed'.
+        #
+        # Also documented, not 'fixed': every prefix's temporal coord is divided by the TARGET's
+        # fps, while upstream stores fps=1.0 for an image (process_videos.py:161). At the
+        # 1-latent-frame case this feature and the shipped example configs use, the temporal
+        # coord is 0 before the division and 0 after it, so the two conventions agree exactly;
+        # a slot at the target's own length shares the target's fps by construction. The
+        # divergence would only be real for a slot length strictly between the two -- which the
+        # schema refuses (SHOULD-15).
         ref_positions = []
         for ref_latent in ref_latents:
             _rb, _rc, ref_f, ref_h, ref_w = ref_latent.shape
