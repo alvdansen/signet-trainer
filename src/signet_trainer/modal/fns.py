@@ -41,6 +41,22 @@ from signet_trainer.modal.app import (
     weights_vol,
 )
 
+
+def _resolve_under_weights(volume_relative: str | None) -> str | None:
+    """Resolve a Volume-relative weights filename (``ltx25.video_vae_path`` / ``audio_vae_path``)
+    to its absolute path under ``WEIGHTS_DIR`` — the same rule ``model_id`` / ``text_encoder_id``
+    already follow at both 2.5 arms. ``None`` stays ``None`` (monolith layout). An already-absolute
+    path is returned unchanged so a caller that pre-resolved it is not double-prefixed.
+
+    Why this exists: the split-pack VAE paths were threaded RAW into upstream's
+    ``preprocess_dataset(video_vae_path=)`` / ``load_model(video_vae_path=)``, which open them
+    relative to the container cwd -> ``FileNotFoundError`` on the metered A100, post-approval,
+    the first time a real 2.5 split pack was ever mounted (2026-08-29). Pure and CPU-testable.
+    """
+    from signet_trainer.models.ltx25_loader import resolve_weights_relative  # noqa: PLC0415
+
+    return resolve_weights_relative(volume_relative, WEIGHTS_DIR)
+
 # A single function-call caps at 24h on Modal (RESEARCH.md Q5 / CLAUDE.md "Timeouts").
 TWENTY_FOUR_HOURS = 24 * 60 * 60
 
@@ -410,6 +426,14 @@ def ltx25_preprocess(
 
     checkpoint_path = str(WEIGHTS_DIR / model_id)
     text_encoder_path = str(WEIGHTS_DIR / gemma_root)
+    # Split-pack VAE files are Volume-relative under WEIGHTS_DIR exactly like model_id /
+    # text_encoder_id (Ltx25Config docs: "filename under WEIGHTS_DIR"). They were threaded RAW into
+    # upstream's preprocess_dataset(video_vae_path=, audio_vae_path=), which opens them relative to
+    # the container cwd -> FileNotFoundError on the metered A100, post-approval (first live 2.5
+    # preprocess, 2026-08-29). Resolve them once, here, so every downstream use (the VAE-compression
+    # self-check, the canonical pass, the per-slot encoder) sees the same absolute path.
+    video_vae_path = _resolve_under_weights(video_vae_path)
+    audio_vae_path = _resolve_under_weights(audio_vae_path)
 
     # Normalize the threaded slot list ONCE, here, into the canonical provenance record shape: the
     # mixed-cache check below and write_provenance further down must compare/record the SAME value
@@ -1301,7 +1325,11 @@ def ltx25_train(config_yaml: str) -> None:
     # Header-only (no tensor materialization) — cheap, mirrors train/validate_gate.py's own
     # header-only pattern. Fires BEFORE load_ltx25_components mounts the checkpoint.
     read_ltx25_checkpoint_metadata(checkpoint_path)
-    assert_ltx25_vae_compression(checkpoint_path, config.ltx25.video_vae_path)
+    # Split-pack VAE files are Volume-relative under WEIGHTS_DIR, like model_id (see
+    # _resolve_under_weights) — resolved ONCE here and reused by load_ltx25_components below.
+    video_vae_path = _resolve_under_weights(config.ltx25.video_vae_path)
+    audio_vae_path = _resolve_under_weights(config.ltx25.audio_vae_path)
+    assert_ltx25_vae_compression(checkpoint_path, video_vae_path)
 
     # ── (4) load LTX-2.5 components — no Gemma (deviation #1 above) ──────────────────────────────
     device = "cuda"
@@ -1309,8 +1337,8 @@ def ltx25_train(config_yaml: str) -> None:
         checkpoint_path=checkpoint_path,
         text_encoder_path=text_encoder_path,
         device=device,
-        video_vae_path=config.ltx25.video_vae_path,
-        audio_vae_path=config.ltx25.audio_vae_path,
+        video_vae_path=video_vae_path,
+        audio_vae_path=audio_vae_path,
         with_video_vae_decoder=False,  # in-loop sampling refused above (deviation #3)
         with_text_encoder=False,  # never needed — precomputed conditions only (deviation #1)
     )

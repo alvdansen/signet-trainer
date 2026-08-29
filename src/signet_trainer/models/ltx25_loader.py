@@ -29,6 +29,8 @@ Port source (read via ``gh`` against ``Lightricks/LTX-2`` at the ``v1.2.0`` tag,
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import json
 import logging
 import re
@@ -345,3 +347,28 @@ def assert_ltx25_vae_compression(
             "real factors."
         )
     return observed
+
+
+def resolve_weights_relative(volume_relative: str | None, weights_dir) -> str | None:
+    """Resolve a Volume-relative weights filename to its absolute path under ``weights_dir``.
+
+    The split-pack fields ``ltx25.video_vae_path`` / ``ltx25.audio_vae_path`` are documented as
+    "filename under WEIGHTS_DIR" — the same rule ``model.model_id`` / ``model.text_encoder_id``
+    follow — but both 2.5 arms threaded them RAW into upstream's ``preprocess_dataset(video_vae_path=)``
+    / ``load_model(video_vae_path=)``, which open them relative to the container cwd. First live
+    2.5 preprocess (2026-08-29, real split pack mounted for the first time): ``FileNotFoundError:
+    ltx-2.5/vae/ltx-2.5-video-vae-bf16.safetensors`` on the metered A100, post-approval.
+
+    Pure (stdlib only) so it is CPU-testable without importing ``modal``:
+      * ``None`` -> ``None`` (monolith layout: upstream derives the VAE from the checkpoint);
+      * an absolute POSIX path is returned unchanged (never double-prefixed);
+      * anything else -> ``str(weights_dir / volume_relative)``.
+    """
+    if volume_relative is None:
+        return None
+    from pathlib import PurePosixPath  # noqa: PLC0415
+
+    if PurePosixPath(volume_relative).is_absolute():
+        return volume_relative
+    # as_posix(): the container is Linux; a Windows dry-run host must not turn this into backslashes.
+    return (Path(weights_dir) / volume_relative).as_posix()
