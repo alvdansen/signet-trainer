@@ -8,19 +8,19 @@ The third concrete ``TrainingStrategy`` and a sibling of the validated ``SingleF
 
 The ONLY structural change over the siblings — the five documented moves from 07-RESEARCH Pattern 1:
 
-  (1) Patchify BOTH the target latent and the reference latent. ``ref_seq_len`` / ``target_seq_len``
+  (1) Patchify the target latent AND every ordered reference latent (one prefix per slot). ``ref_seq_len`` / ``target_seq_len``
       are the two patchified lengths; the combined sequence is ``ref_seq_len + target_seq_len`` long.
   (2) The reference prefix is CLEAN (never noised, per-token timestep 0 — it is pure conditioning).
       The target half reuses single_frame's first-frame conditioning mask + ``torch.where`` clean
       substitution + per-token timestep-0 (single_frame.py:142-157), applied to the TARGET tokens only.
   (3) ``video_targets = noise - target_latents`` — the TARGET-ONLY velocity target, length
       ``target_seq_len`` (NOT the combined sequence). This is the contract difference from single/multi.
-  (4) ``combined_latents = cat([ref_latents_clean, noisy_target], dim=1)``. RoPE positions are built
+  (4) ``combined_latents = cat([*ref_latents_clean, noisy_target], dim=1)`` in SLOT ORDER. RoPE positions are built
       TWICE (once at reference latent dims, once at target latent dims) and concatenated on the
       sequence axis. The ``reference_downscale_factor != 1`` height/width-axis scaling branch is
       present but INERT at the default 1 (D-7-REF11).
   (5) ``video_loss_mask = cat([zeros(B, ref_seq_len, bool), ~target_conditioning_mask], dim=1)`` —
-      the reference prefix is NEVER in the loss.
+      NO reference prefix is ever in the loss (``ref_seq_len`` is the total over all slots).
 
 ``compute_loss`` slices ``model_output[:, ref_seq_len:, :]`` before the masked MSE (L-3 guard):
 loss on the reference prefix trains a dead/leaky adapter with no controllable behaviour. Because
@@ -43,7 +43,13 @@ from typing import Any
 
 import torch
 
-from signet_trainer.conditioning.strategy import ModelInputs, TrainingStrategy
+from signet_trainer.conditioning.strategy import (
+    MAX_REFERENCE_SLOTS,
+    REFERENCE_BATCH_KEYS,
+    REFERENCE_LATENT_DIRS,
+    ModelInputs,
+    TrainingStrategy,
+)
 from signet_trainer.train.flow_match import FlowMatchingSchedule
 from signet_trainer.train.step import (
     DEFAULT_FPS,
@@ -56,9 +62,10 @@ from signet_trainer.train.step import (
 class ICLoraStrategy(TrainingStrategy):
     """IC-LoRA in-context reference-control training strategy (LTX-2.3 ``video_to_video`` port).
 
-    Concatenates a CLEAN reference-latent prefix to the noised target, builds RoPE positions for
-    each half separately and concatenates them on the sequence axis, and computes the loss ONLY on
-    the target slice (``model_output[:, ref_seq_len:, :]``). It is the FIRST strategy to populate
+    Concatenates one CLEAN reference-latent prefix PER ORDERED SLOT to the noised target, builds
+    RoPE positions for each block separately and concatenates them on the sequence axis, and
+    computes the loss ONLY on the target slice (``model_output[:, ref_seq_len:, :]``, where
+    ``ref_seq_len`` is the TOTAL over every prefix). It is the FIRST strategy to populate
     ``ModelInputs.ref_seq_len`` (the split index reserved on the contract at strategy.py:114/123) and
     the FIRST with a third data source (``reference_latents`` — single_frame.py:86 reserves exactly
     this).
@@ -76,6 +83,13 @@ class ICLoraStrategy(TrainingStrategy):
         reference_downscale_factor: RoPE height/width-axis scale for the reference positions when the
             reference latent is a downscaled view of the target (canonical ``ref0.5`` adapters use 2).
             At the default 1 (D-7-REF11) the scaling branch is inert and ``ref``/``target`` share dims.
+        reference_sources: ORDERED reference-latent source dir names (LTX-2.5 Stage 1.5). The
+            DEFAULT ``("reference_latents",)`` is exactly the single-slot 2.3 behaviour, so every
+            existing caller is byte-identical; a 2- or 3-entry tuple concatenates that many clean
+            prefixes in slot order. Each name must be one of
+            ``strategy.REFERENCE_LATENT_DIRS`` (the dirs are fixed BY INDEX — see that constant for
+            why they are not configurable) and the batch key each slot arrives under is the
+            parallel entry of ``strategy.REFERENCE_BATCH_KEYS``.
         device / dtype: compute placement (cuda / bf16 on Modal; cpu / float32 in unit tests).
         fps: fallback frame-rate for the temporal RoPE coord (overridden by sample metadata).
     """
@@ -87,6 +101,7 @@ class ICLoraStrategy(TrainingStrategy):
         *,
         first_frame_conditioning_p: float = 0.0,
         reference_downscale_factor: int = 1,
+        reference_sources: Sequence[str] = (REFERENCE_LATENT_DIRS[0],),
         device: Any = "cuda",
         dtype: torch.dtype = torch.bfloat16,
         fps: float = DEFAULT_FPS,
@@ -95,17 +110,43 @@ class ICLoraStrategy(TrainingStrategy):
         self.schedule = schedule
         self.first_frame_conditioning_p = first_frame_conditioning_p
         self.reference_downscale_factor = reference_downscale_factor
+        self.reference_sources = tuple(reference_sources)
         self.device = device
         self.dtype = dtype
         self.fps = fps
+        # Structural guard, not a style check: an unknown source dir would build a data_sources map
+        # keyed on a name ``_PRECOMPUTED_SOURCE_OUTPUT_KEYS`` does not carry (KeyError at wiring) or
+        # — worse — index the wrong batch key here and silently train slot 2's media as slot 1.
+        if not 1 <= len(self.reference_sources) <= MAX_REFERENCE_SLOTS:
+            raise ValueError(
+                f"reference_sources must carry 1..{MAX_REFERENCE_SLOTS} entries, got "
+                f"{list(self.reference_sources)}."
+            )
+        if len(set(self.reference_sources)) != len(self.reference_sources):
+            raise ValueError(
+                f"reference_sources must be unique, got {list(self.reference_sources)}."
+            )
+        unknown = [s for s in self.reference_sources if s not in REFERENCE_LATENT_DIRS]
+        if unknown:
+            raise ValueError(
+                f"reference_sources {unknown} are not ordered reference-latent dirs: allowed names "
+                f"are {list(REFERENCE_LATENT_DIRS)} (fixed BY INDEX — see "
+                f"conditioning/strategy.py::REFERENCE_LATENT_DIRS)."
+            )
+        self.reference_batch_keys: tuple[str, ...] = tuple(
+            REFERENCE_BATCH_KEYS[REFERENCE_LATENT_DIRS.index(name)]
+            for name in self.reference_sources
+        )
 
     def get_data_sources(self) -> Sequence[Any]:
         """The signet nested-sample sources this strategy reads.
 
         The FIRST strategy with a third source: ``reference_latents`` (in addition to the siblings'
-        ``latents`` / ``conditions``). single_frame.py:86 reserves exactly this addition.
+        ``latents`` / ``conditions``). single_frame.py:86 reserves exactly this addition. With
+        ordered multi-reference (Stage 1.5) the tail widens to one entry PER SLOT, in slot order —
+        at the default single slot this returns the literal 2.3 list unchanged.
         """
-        return ["latents", "conditions", "reference_latents"]
+        return ["latents", "conditions", *self.reference_sources]
 
     def _unwrap_latent(self, latent: torch.Tensor) -> torch.Tensor:
         """Move a latent to (device, dtype) and normalize ``[C, F, H, W]`` -> ``[B=1, C, F, H, W]``."""
@@ -152,13 +193,14 @@ class ICLoraStrategy(TrainingStrategy):
         """Turn a signet ``PrecomputedDataset`` sample into the IC-LoRA ``ModelInputs`` (concat form).
 
         Ports ``video_to_video.prepare_training_inputs`` (RESEARCH §Code Examples): patchify target +
-        reference, noise the TARGET only (reference is clean), build the two conditioning masks,
-        concatenate ``[ref, target]`` latents / timesteps / positions / loss-mask, and return a
-        ``ModelInputs`` whose ``video_targets`` is TARGET-ONLY and whose ``ref_seq_len`` marks the split.
+        every ordered reference, noise the TARGET only (references are clean), build the two
+        conditioning masks, concatenate ``[ref_1, ..., ref_N, target]`` latents / timesteps /
+        positions / loss-mask, and return a ``ModelInputs`` whose ``video_targets`` is TARGET-ONLY
+        and whose ``ref_seq_len`` (the SUM over prefixes) marks the split.
 
         Args:
-            batch: a signet nested sample carrying ``latent_conditions`` (target), ``ref_latent_conditions``
-                (reference), and ``text_conditions``.
+            batch: a signet nested sample carrying ``latent_conditions`` (target), one
+                ``ref_latent_conditions[_2|_3]`` entry per ordered slot, and ``text_conditions``.
             rng: a ``numpy.random.Generator`` for the timestep draw. ``None`` -> a fresh default
                 generator (function-local numpy import — keeps module top torch + stdlib).
         """
@@ -172,22 +214,26 @@ class ICLoraStrategy(TrainingStrategy):
         dtype = self.dtype
 
         latent_conditions = batch["latent_conditions"]
-        ref_latent_conditions = batch["ref_latent_conditions"]
         text_conditions = batch["text_conditions"]
 
-        # ── unwrap + normalize BOTH latents to [B, C, F, H, W] (Pitfall 2) ───────────────────────
+        # unwrap + normalize EVERY latent to [B, C, F, H, W] (Pitfall 2). One reference latent
+        # per ORDERED slot, read in slot order from the batch keys the slot list fixes; at the
+        # single-slot default this is exactly ``batch["ref_latent_conditions"]``.
         target_latent = self._unwrap_latent(latent_conditions["latents"])
-        ref_latent = self._unwrap_latent(ref_latent_conditions["latents"])
+        ref_latents = [
+            self._unwrap_latent(batch[key]["latents"]) for key in self.reference_batch_keys
+        ]
         batch_size, _channels, tgt_f, tgt_h, tgt_w = target_latent.shape
-        _rb, _rc, ref_f, ref_h, ref_w = ref_latent.shape
 
         fps = _meta_float(latent_conditions, "fps", self.fps)
 
-        # ── (1) patchify BOTH: [B, C, F, H, W] -> [B, seq_len, C] ────────────────────────────────
+        # (1) patchify ALL: [B, C, F, H, W] -> [B, seq_len, C]
         target_latent_patched = deps.patchifier.patchify(target_latent)  # [B, target_seq, C]
-        ref_latent_patched = deps.patchifier.patchify(ref_latent)  # [B, ref_seq, C]
+        ref_latents_patched = [deps.patchifier.patchify(r) for r in ref_latents]  # per slot
         target_seq_len = target_latent_patched.shape[1]
-        ref_seq_len = ref_latent_patched.shape[1]
+        # ``ref_seq_len`` is the TOTAL prefix length -- the SUM over slots. compute_loss slices
+        # at it unchanged, and at N == 1 it is the single prefix length exactly as before.
+        ref_seq_len = sum(r.shape[1] for r in ref_latents_patched)
 
         # ── noise + shifted-logit-normal sigmas (TARGET length; reference is never noised) ────────
         noise_patched = torch.randn_like(target_latent_patched)
@@ -221,22 +267,38 @@ class ICLoraStrategy(TrainingStrategy):
         # ── reference prefix: ALWAYS conditioning (clean, per-token timestep 0) ───────────────────
         ref_timesteps = torch.zeros(batch_size, ref_seq_len, dtype=dtype, device=device)
 
-        # ── (4) concatenate [ref, target] on the sequence axis ───────────────────────────────────
-        combined_latents = torch.cat([ref_latent_patched, noisy_target], dim=1)
+        # (4) concatenate [ref_1, ..., ref_N, target] on the sequence axis, in SLOT ORDER.
+        combined_latents = torch.cat([*ref_latents_patched, noisy_target], dim=1)
         combined_timesteps = torch.cat([ref_timesteps, target_timesteps], dim=1)
 
-        # ── positions: build each half at its OWN latent dims, then concat on the sequence axis ───
-        ref_positions = self._build_video_positions(
-            frames=ref_f, height=ref_h, width=ref_w, batch_size=batch_size, fps=fps
-        )
-        if self.reference_downscale_factor != 1:  # INERT at the default 1 (D-7-REF11)
-            ref_positions = ref_positions.clone()
-            ref_positions[:, 1, ...] *= self.reference_downscale_factor  # height axis
-            ref_positions[:, 2, ...] *= self.reference_downscale_factor  # width axis (time unchanged)
+        # positions: build EACH prefix at its OWN latent dims, then concat on the sequence axis.
+        # Every prefix starts at RoPE t=0 -- signet applies NO temporal offset between slots
+        # (upstream flexible.py:642-656 shifts reference positions only for temporal_sf > 1,
+        # which is NOT ported). Slots are distinguished by SEQUENCE ORDER and CONTENT only; the
+        # adapter learns the order because the dataset fixes it. Documented, not 'fixed'.
+        #
+        # Also documented, not 'fixed': every prefix's temporal coord is divided by the TARGET's
+        # fps, while upstream stores fps=1.0 for an image (process_videos.py:161). At the
+        # 1-latent-frame case this feature and the shipped example configs use, the temporal
+        # coord is 0 before the division and 0 after it, so the two conventions agree exactly;
+        # a slot at the target's own length shares the target's fps by construction. The
+        # divergence would only be real for a slot length strictly between the two -- which the
+        # schema refuses (SHOULD-15).
+        ref_positions = []
+        for ref_latent in ref_latents:
+            _rb, _rc, ref_f, ref_h, ref_w = ref_latent.shape
+            slot_positions = self._build_video_positions(
+                frames=ref_f, height=ref_h, width=ref_w, batch_size=batch_size, fps=fps
+            )
+            if self.reference_downscale_factor != 1:  # INERT at the default 1 (D-7-REF11)
+                slot_positions = slot_positions.clone()
+                slot_positions[:, 1, ...] *= self.reference_downscale_factor  # height axis
+                slot_positions[:, 2, ...] *= self.reference_downscale_factor  # width axis
+            ref_positions.append(slot_positions)
         target_positions = self._build_video_positions(
             frames=tgt_f, height=tgt_h, width=tgt_w, batch_size=batch_size, fps=fps
         )
-        positions = torch.cat([ref_positions, target_positions], dim=2)  # [B, 3, ref+target, 2]
+        positions = torch.cat([*ref_positions, target_positions], dim=2)  # [B, 3, total, 2]
 
         # ── text context: int attention mask -> additive (−inf) float mask ───────────────────────
         video_prompt_embeds = text_conditions["video_prompt_embeds"].to(device, dtype=dtype)

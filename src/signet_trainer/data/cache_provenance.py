@@ -48,7 +48,23 @@ def read_provenance(output_dir: str) -> dict[str, Any] | None:
     return parsed if isinstance(parsed, dict) else None
 
 
-def write_provenance(output_dir: str, *, ltx_generation: str, gemma_root: str) -> None:
+def _normalized_references(records: Any) -> list[dict[str, Any]]:
+    """A recorded/configured slot list as a comparable value. ``None`` and a missing key both mean
+    "no ordered reference slots" and normalize to ``[]``, which is what makes a Stage-1 cache
+    (written before this change, with no ``references`` key at all) compare EQUAL to a config that
+    declares none — the byte-identity guarantee — and UNEQUAL to one that declares two."""
+    if not records:
+        return []
+    return [dict(record) for record in records]
+
+
+def write_provenance(
+    output_dir: str,
+    *,
+    ltx_generation: str,
+    gemma_root: str,
+    references: list[dict[str, Any]] | None = None,
+) -> None:
     """Stamp ``<output_dir>/PROVENANCE.json`` at encode time.
 
     ⛔⛔ CALL ORDER (refuter MUST-CHANGE, HIGH — the commit-or-vanish pitfall applied to THIS file):
@@ -59,17 +75,33 @@ def write_provenance(output_dir: str, *, ltx_generation: str, gemma_root: str) -
     ``assert_cache_provenance`` then treats the freshly Gemma-4-encoded cache as "missing
     provenance == legacy 2.3" and refuses it: fail-closed (no silent corruption), but the Stage-1
     workflow could never pass its own gate. ``modal/fns.py::ltx25_preprocess`` calls this
-    immediately after the canonical encode returns and strictly BEFORE its own
-    ``dataset_vol.commit()``.
+    immediately after the canonical encode AND the per-slot reference encodes return, and strictly
+    BEFORE its own ``dataset_vol.commit()``.
+
+    ``references`` (LTX-2.5 Stage 1.5) is the ordered slot list this cache was encoded with, in the
+    ``[{"column", "latents_dir", "frames"}, ...]`` shape ``prep/ltx25_reference_encode.
+    reference_slot_records`` produces. ``None`` OMITS the key entirely, so a Stage-1 cache and a
+    reference-free 2.5 encode keep the exact two-key payload they have today.
     """
     path = _provenance_path(output_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {"ltx_generation": ltx_generation, "gemma_root": gemma_root}
+    payload: dict[str, Any] = {"ltx_generation": ltx_generation, "gemma_root": gemma_root}
+    # ``references`` is OMITTED when None, never written as null/[]. Two reasons, both about not
+    # rewriting history: every Stage-1 cache already on the Volume carries the two-key payload, and
+    # ``assert_cache_provenance`` treats a MISSING key as "no slots" -- so omission keeps a
+    # single-reference (or reference-free) 2.5 encode byte-identical to what Stage 1 wrote, and the
+    # key's PRESENCE is itself the signal that this cache was produced by a slot-aware encode.
+    if references is not None:
+        payload["references"] = _normalized_references(references)
     path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
 
 
 def assert_output_dir_ready_for_ltx25_encode(
-    output_dir: str, *, gemma_root: str, overwrite: bool
+    output_dir: str,
+    *,
+    gemma_root: str,
+    overwrite: bool,
+    references: list[dict[str, Any]] | None = None,
 ) -> None:
     """Refuse an ``ltx25_preprocess`` encode into a non-empty ``output_dir`` lacking MATCHING
     provenance — the mixed-cache case (refuter MUST-FIX, HIGH).
@@ -87,11 +119,18 @@ def assert_output_dir_ready_for_ltx25_encode(
       * ``overwrite=True`` — the canonical encoder is told to re-produce EVERY sample rather than
         skip already-encoded ones, so no stale item can hide underneath a freshly-stamped
         provenance file (a full re-encode, not an incremental one);
-      * ``output_dir`` already carries MATCHING provenance (``ltx_generation == '2.5'`` AND the
-        SAME ``gemma_root``) — an incremental ltx25-on-ltx25 re-run against its own prior output.
+      * ``output_dir`` already carries MATCHING provenance (``ltx_generation == '2.5'``, the SAME
+        ``gemma_root`` AND the SAME ordered reference slot list) — an incremental ltx25-on-ltx25
+        re-run against its own prior output.
 
     Refuses otherwise: a non-empty dir with no provenance, or provenance recording a different
-    generation/Gemma root, and ``overwrite`` was not explicitly set.
+    generation / Gemma root / slot list, and ``overwrite`` was not explicitly set.
+
+    The slot list is compared for the SAME reason as the Gemma root (LTX-2.5 Stage 1.5): an
+    incremental encode into a dir whose slot -> column mapping changed skips the already-present
+    ``.pt`` files, so ``reference_latents_2/`` would keep the OLD column's latents while
+    ``write_provenance`` stamped the whole root with the NEW slot list — a mixed cache certified
+    clean, exactly the class this function exists to refuse.
     """
     root = Path(output_dir)
     if not root.exists() or not any(root.iterdir()):
@@ -103,11 +142,14 @@ def assert_output_dir_ready_for_ltx25_encode(
         recorded is not None
         and recorded.get("ltx_generation") == "2.5"
         and recorded.get("gemma_root") == gemma_root
+        and _normalized_references(recorded.get("references"))
+        == _normalized_references(references)
     ):
         return
     raise ValueError(
         f"{output_dir} is non-empty and its existing content does not carry MATCHING "
-        f"PROVENANCE.json (ltx_generation='2.5', gemma_root={gemma_root!r}) — refusing to encode "
+        f"PROVENANCE.json (ltx_generation='2.5', gemma_root={gemma_root!r}, "
+        f"references={_normalized_references(references)}) — refusing to encode "
         "into it. The canonical encode is INCREMENTAL (it skips already-encoded samples unless "
         "overwrite=True): a dir left over from a 2.3/Gemma-3 encode, or a DIFFERENT Gemma root, "
         "would silently keep its stale conditions/*.pt items untouched while write_provenance "
@@ -119,7 +161,11 @@ def assert_output_dir_ready_for_ltx25_encode(
 
 
 def assert_cache_provenance(
-    output_dir: str, *, configured_generation: str, configured_gemma_root: str
+    output_dir: str,
+    *,
+    configured_generation: str,
+    configured_gemma_root: str,
+    configured_references: list[dict[str, Any]] | None = None,
 ) -> None:
     """Refuse a generation OR Gemma-root mismatch between a precomputed cache and a train run.
 
@@ -135,6 +181,13 @@ def assert_cache_provenance(
     feature-extractor/connector that produces ``video_prompt_embeds`` is dimensioned by the
     SPECIFIC Gemma root paired at encode time, not merely by "which generation" — a same-generation
     root swap is exactly as real a mismatch as a generation swap (LTX25_UPSTREAM_DIFF.md §D).
+
+    ``configured_references`` (LTX-2.5 Stage 1.5) is compared the same way, with a MISSING key
+    treated as ``[]``. That single normalization is what refuses a 2-slot cache to a 3-slot train
+    config, a slot list whose column order changed, and — the common case — an ic_lora-on-2.5 train
+    against a Stage-1 cache that has no reference latents at all: refused HERE, naming both slot
+    lists, rather than as ``PrecomputedDataset``'s ``FileNotFoundError`` on
+    ``reference_latents_2/`` after the model is already resident.
     """
     recorded = read_provenance(output_dir)
     if recorded is None:
@@ -152,6 +205,8 @@ def assert_cache_provenance(
         return
 
     recorded_generation = recorded.get("ltx_generation")
+    # (the reference-slot comparison runs after the generation/root checks below, so a cache that
+    # is wrong on BOTH still reports the more fundamental mismatch first)
     if recorded_generation != configured_generation:
         raise ValueError(
             f"{output_dir}'s PROVENANCE.json records ltx_generation={recorded_generation!r} but "
@@ -170,4 +225,19 @@ def assert_cache_provenance(
                 "num_hidden_layers, LTX25_UPSTREAM_DIFF.md §D) and cannot feed this run's "
                 "connector. Re-run ltx25_preprocess with model.text_encoder_id="
                 f"{configured_gemma_root!r}, or point at a cache provenanced for it."
+            )
+
+        recorded_refs = _normalized_references(recorded.get("references"))
+        configured_refs = _normalized_references(configured_references)
+        if recorded_refs != configured_refs:
+            raise ValueError(
+                f"{output_dir}'s PROVENANCE.json records reference slots {recorded_refs} but this "
+                f"run is configured for {configured_refs} — a cache encoded with one ordered slot "
+                "list cannot feed a train run configured for another. The slot ORDER is "
+                "load-bearing (every prefix sits at RoPE t=0, so slots are distinguished by "
+                "sequence order and content alone), and a missing/short slot dir would otherwise "
+                "surface as a FileNotFoundError, or — with "
+                "data.strict_precomputed_pairing false — as a silently shrunken corpus. Re-run "
+                "ltx25_preprocess with this config's conditioning.references, or point "
+                "data.preprocessed_data_root at a cache encoded for it."
             )

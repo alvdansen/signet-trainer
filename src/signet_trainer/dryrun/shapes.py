@@ -1431,13 +1431,17 @@ def build_dryrun_inputs(cfg: SignetConfig) -> ModelInputs:
     )
 
     if cfg.conditioning.mode == "ic_lora":
-        # IC-LoRA DOUBLED sequence (Plan 07-07, mirrors ICLoraStrategy.prepare_training_inputs): a
-        # CLEAN reference prefix concatenated to the noised target. ref is 1:1 with the target
-        # (D-7-REF11) so ``ref_seq_len == seq_len`` and ``combined == 2 * seq_len``. This is the CPU
+        # IC-LoRA extended sequence (Plan 07-07, mirrors ICLoraStrategy.prepare_training_inputs):
+        # one CLEAN reference prefix PER ORDERED SLOT concatenated to the noised target. With no
+        # slot list the single reference is 1:1 with the target (D-7-REF11), so
+        # ``ref_seq_len == seq_len`` and ``combined == 2 * seq_len``; with N slots the prefix total
+        # is the SUM of their own geometries. This is the CPU
         # proof that L-3 (loss on the reference prefix — the dead-adapter bug, Pitfall 1) cannot
         # reach a metered run: the reference-prefix half of ``video_loss_mask`` is ALL False and
         # ``video_targets`` is TARGET-ONLY (length ``seq_len``, NOT the combined sequence).
-        ref_seq_len = seq_len
+        # Stage 1.5: the prefix total is the SUM over ordered slots at THEIR own geometry; with no
+        # slot list it is the target geometry, exactly as before (byte-identical legacy pricing).
+        ref_seq_len = ic_lora_reference_seq_len(cfg)
         combined = ref_seq_len + seq_len
 
         # TARGET-half first-frame conditioning (deterministic port of single_frame.py:142-157 — no
@@ -1647,10 +1651,12 @@ def _assert_contract(cfg: SignetConfig, mi: ModelInputs) -> None:
     D = VIDEO_LATENT_CHANNELS
 
     if cfg.conditioning.mode == "ic_lora":
-        # IC-LoRA DOUBLED-sequence contract (Plan 07-07). The generic seq_len shape asserts below do
-        # NOT apply — every video-side tensor is ``combined = ref_seq_len + seq_len`` long, while
+        # IC-LoRA extended-sequence contract (Plan 07-07). The generic seq_len shape asserts below
+        # do NOT apply — every video-side tensor is ``combined = ref_seq_len + seq_len`` long, while
         # ``video_targets`` is TARGET-ONLY (length ``seq_len``). Assert the three L-3 invariants.
-        ref_seq_len = seq_len  # D-7-REF11: reference is 1:1 with the target.
+        # Same single source as the arm above: Sigma over ordered slots, or the target geometry
+        # (D-7-REF11, reference 1:1 with the target) when no slot list is configured.
+        ref_seq_len = ic_lora_reference_seq_len(cfg)
         combined = ref_seq_len + seq_len
 
         assert mi.ref_seq_len == ref_seq_len, (
@@ -1917,6 +1923,73 @@ def infer_reference_downscale_factor(
             f"(ref (H={ref_h}, W={ref_w}) -> target (H={tgt_h}, W={tgt_w}))."
         )
     return scale_h
+
+
+def ic_lora_reference_seq_len(cfg: SignetConfig) -> int:
+    """Total IC-LoRA reference-prefix token count for ``cfg`` — the number the gate PRICES.
+
+    LEGACY (``conditioning.references is None``, i.e. every 2.3 ic_lora config): the reference is
+    1:1 with the target (D-7-REF11), so this is exactly ``compute_seq_len(*training_dims)`` and the
+    arm below is byte-identical to what it has always priced.
+
+    ORDERED SLOTS (LTX-2.5 Stage 1.5): the SUM over slots of that slot's OWN geometry — the target
+    canvas at the slot's own frame count, ``(H // 32) * (W // 32) * ((frames_i - 1) // 8 + 1)``.
+    A 1-frame image reference against a 25-frame target therefore prices ONE latent frame, not
+    four: pricing every slot at target geometry would over-state the sequence by ~3x per slot and
+    make the guardrail refuse runs that fit.
+    """
+    width, height, frames = cfg.training_dims
+    references = getattr(cfg.conditioning, "references", None)
+    if not references:
+        return compute_seq_len(width, height, frames)
+    return sum(compute_seq_len(width, height, slot.frames) for slot in references)
+
+
+def assert_reference_slot_latents(
+    ref_shape: Any,
+    target_shape: Any,
+    *,
+    frames: int,
+    downscale_factor: int = 1,
+) -> None:
+    """Per-SLOT preflight for ordered multi-reference (LTX-2.5 Stage 1.5). SPATIAL-only + own length.
+
+    The sibling of :func:`assert_paired_reference`, which is deliberately left BYTE-IDENTICAL for
+    the 2.3 path: that function refuses ``ref_f != tgt_f`` because a 2.3 reference is a clip
+    temporally aligned 1:1 with the target, and it is right to. An ordered IMAGE reference against
+    a 25-frame target is the opposite case — ``ref_f == 1`` while ``tgt_f == 4`` is the NORMAL,
+    intended shape — so reusing the 2.3 guard here would refuse every sample of the very corpus
+    this feature exists for.
+
+    What IS still checked, before any sustained spend:
+
+      * H/W agree with the target under the declared ``downscale_factor`` (via the shared
+        ``infer_reference_downscale_factor``, so a mis-bucketed slot is caught exactly as it is on
+        the 2.3 path — the doubled-sequence OOM, Pitfall 2);
+      * the slot's own LATENT length equals ``(frames - 1) // TIME_SCALE + 1`` for the ``frames``
+        the config declares — this is what catches a slot encoded at the wrong bucket (an image
+        column that silently encoded a clip, or a ``frames: 1`` config pointed at a 25-frame
+        reference dir), which would otherwise change the sequence length the gate priced.
+
+    CPU-pure: shape ints only, no ``ltx_core``, no ``modal``, no CUDA.
+    """
+    ref_f, ref_h, ref_w = _fhw(ref_shape)
+    _tgt_f, tgt_h, tgt_w = _fhw(target_shape)
+    inferred = infer_reference_downscale_factor((ref_h, ref_w), (tgt_h, tgt_w))
+    if inferred != downscale_factor:
+        raise ValueError(
+            f"declared reference_downscale_factor {downscale_factor} != inferred {inferred} from "
+            f"reference (H={ref_h}, W={ref_w}) -> target (H={tgt_h}, W={tgt_w})."
+        )
+    expected_lat_f = (int(frames) - 1) // TIME_SCALE + 1
+    if ref_f != expected_lat_f:
+        raise ValueError(
+            f"reference slot declares frames={frames} (latent length {expected_lat_f}) but its "
+            f"encoded latent carries {ref_f} latent frame(s). The slot's media is not the length "
+            f"the config prices it at — the dry-run sequence budget, the RoPE positions and the "
+            f"encoded tensor would all disagree. Re-encode the slot at frames={frames}, or set "
+            f"conditioning.references[].frames to the media's real length."
+        )
 
 
 def assert_paired_reference(
