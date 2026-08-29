@@ -403,6 +403,7 @@ def ltx25_preprocess(
     )
     from signet_trainer.models.ltx25_loader import assert_ltx25_vae_compression  # noqa: PLC0415
     from signet_trainer.prep.ltx25_reference_encode import (  # noqa: PLC0415
+        assert_no_upstream_reference_roles,
         encode_reference_slots,
         reference_slot_records,
     )
@@ -434,7 +435,40 @@ def ltx25_preprocess(
     # by BARE name, so its scripts/ dir must be on sys.path before the import. /opt/LTX-25, NOT
     # /opt/LTX-2 — the v1.2.0 checkout this image built (delta 1).
     sys.path.insert(0, "/opt/LTX-25/packages/ltx-trainer/scripts")
-    from process_dataset import preprocess_dataset  # noqa: PLC0415
+    from process_dataset import (  # noqa: PLC0415
+        _resolve_columns,
+        detect_dataset_columns,
+        preprocess_dataset,
+    )
+
+    # ── ORDERED MULTI-REFERENCE (Stage 1.5): resolve the dataset's roles ONCE, BEFORE the canonical
+    # pass. Two things depend on it and both must happen before any encode:
+    #
+    #   (a) the REFUSAL. metadata.jsonl may carry a reference ROLE column that is not a slot; the
+    #       canonical pass would encode it into <root>/reference_latents/ -- slot 1's own dir -- and
+    #       slot 1's encode would then skip those files (overwrite=False), the count guard would
+    #       pass on equal counts, and provenance would stamp slot 1's column over another column's
+    #       latents. Silent for the F=1 image targets this feature exists for.
+    #   (b) main_media_column for the per-slot encodes. Resolved by upstream's OWN resolver rather
+    #       than assumed: this fn passes video_column="media_path" to preprocess_dataset, but at
+    #       v1.2.0 that override applies only if the column exists (process_dataset.py:306) while a
+    #       "video" column resolves by convention (:301-304) -- so the name the .pt files are keyed
+    #       on is whichever of the two the dataset actually carries, and guessing wrong un-pairs
+    #       every sample.
+    dataset_roles: dict[str, str] = {}
+    if reference_slots:
+        dataset_roles = _resolve_columns(
+            detect_dataset_columns(metadata_path), "media_path", "caption"
+        )
+        assert_no_upstream_reference_roles(dataset_roles)
+        if "video" not in dataset_roles:
+            raise RuntimeError(
+                f"[ltx25_preprocess] {metadata_path} carries no resolvable VIDEO column "
+                f"(upstream _resolve_columns saw roles {sorted(dataset_roles)}), so the per-slot "
+                "reference encodes have no main_media_column to key their .pt names on — every "
+                "slot would be named after its own reference file and PrecomputedDataset's "
+                "rel-path pairing would drop every sample. Add a 'video' or 'media_path' column."
+            )
 
     preprocess_dataset(
         dataset_file=metadata_path,
@@ -470,31 +504,15 @@ def ltx25_preprocess(
     # compares against) and BEFORE write_provenance (so a slot shortfall refuses without ever
     # stamping the root as clean). The upstream callable and the GPU-memory context manager are
     # passed IN — prep/ltx25_reference_encode.py imports neither, which is what makes the loop
-    # CPU-testable. The TARGET video column is resolved by upstream's OWN resolver rather than
-    # assumed: ltx25_preprocess passes video_column="media_path" to preprocess_dataset, but at
-    # v1.2.0 that override applies only if the column exists (process_dataset.py:306) while a
-    # "video" column resolves by convention (:301-304) — so the name the .pt files are keyed on is
-    # whichever of the two the dataset actually carries, and guessing wrong un-pairs every sample.
+    # CPU-testable. ``dataset_roles`` was resolved and refused-on above, before the canonical pass.
     if reference_slots:
         from ltx_trainer.gpu_utils import free_gpu_memory_context  # noqa: PLC0415
-        from process_dataset import _resolve_columns, detect_dataset_columns  # noqa: PLC0415
         from process_videos import compute_latents  # noqa: PLC0415
 
-        roles = _resolve_columns(
-            detect_dataset_columns(metadata_path), "media_path", "caption"
-        )
-        if "video" not in roles:
-            raise RuntimeError(
-                f"[ltx25_preprocess] {metadata_path} carries no resolvable VIDEO column "
-                f"(upstream _resolve_columns saw roles {sorted(roles)}), so the per-slot reference "
-                "encodes have no main_media_column to key their .pt names on — every slot would be "
-                "named after its own reference file and PrecomputedDataset's rel-path pairing "
-                "would drop every sample. Add a 'video' or 'media_path' column."
-            )
         encode_reference_slots(
             compute_latents,
             metadata_path=metadata_path,
-            main_media_column=roles["video"],
+            main_media_column=dataset_roles["video"],
             slots=reference_slots,
             target_buckets=[tuple(bucket) for bucket in resolution_buckets],
             output_root=output_dir,

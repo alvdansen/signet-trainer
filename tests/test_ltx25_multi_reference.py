@@ -667,6 +667,35 @@ def test_a_short_slot_dir_is_refused_before_the_commit(tmp_path: Path) -> None:
         )
 
 
+def test_upstream_reference_roles_in_the_dataset_are_refused() -> None:
+    """S3, the container-side half of finding 1. The schema refuses a role NAME as a slot COLUMN;
+    this refuses a reference role present in the DATASET alongside a slot list, which the config
+    cannot see. `reference_video` -> `reference_latents/` IS slot 1's dir."""
+    from signet_trainer.prep.ltx25_reference_encode import (
+        UPSTREAM_REFERENCE_ROLES,
+        assert_no_upstream_reference_roles,
+    )
+
+    # a clean dataset passes
+    assert_no_upstream_reference_roles({"video": "media_path", "caption": "caption"})
+    # ...as does one carrying roles that collide with NO slot dir
+    assert_no_upstream_reference_roles(
+        {"video": "video", "caption": "caption", "video_mask": "mask", "audio": "audio"}
+    )
+
+    for role in UPSTREAM_REFERENCE_ROLES:
+        with pytest.raises(RuntimeError, match="reference-role column"):
+            assert_no_upstream_reference_roles(
+                {"video": "media_path", "caption": "caption", role: f"some_{role}_column"}
+            )
+
+    # the LEGACY alias resolves to the reference_video ROLE, and the message names the real COLUMN
+    with pytest.raises(RuntimeError, match="ref_media_path"):
+        assert_no_upstream_reference_roles(
+            {"video": "video", "reference_video": "ref_media_path"}
+        )
+
+
 def test_slot_dirs_are_fixed_by_index() -> None:
     assert [slot_latents_dir(i) for i in range(MAX_REFERENCE_SLOTS)] == list(REFERENCE_LATENT_DIRS)
     with pytest.raises(ValueError, match="out of range"):
@@ -833,6 +862,47 @@ def _fn_source(module_rel: str, fn_name: str) -> str:
     raise AssertionError(f"{fn_name} not found in {module_rel}")
 
 
+def _fn_node(module_rel: str, fn_name: str) -> ast.FunctionDef:
+    """The parsed ``FunctionDef`` for ``fn_name`` in ``module_rel``.
+
+    Substring pins over `modal/*.py` proved too weak: the verifier's mutations x7/x8/x9 (preflight
+    only slot 1; drop `free_gpu_memory_context=`; drop `references=` from `write_provenance`) all
+    survived them, because the substrings were satisfied by OTHER lines -- an import, and a
+    different call passing the same keyword. These helpers inspect the actual call nodes and their
+    keywords, the way `tests/test_ltx25_entrypoint.py:188-215` already does for `preprocess_dataset`.
+    """
+    text = (_ROOT / "src" / "signet_trainer" / module_rel).read_text(encoding="utf-8")
+    for node in ast.walk(ast.parse(text)):
+        if isinstance(node, ast.FunctionDef) and node.name == fn_name:
+            return node
+    raise AssertionError(f"{fn_name} not found in {module_rel}")
+
+
+def _callee_name(call: ast.Call) -> str:
+    return getattr(call.func, "id", getattr(call.func, "attr", ""))
+
+
+def _calls_to(node: ast.AST, callee: str) -> list[ast.Call]:
+    """Every ``ast.Call`` to ``callee`` inside ``node``. An import of that NAME is not a Call, and a
+    call to a DIFFERENT function passing the same keyword is a different callee -- which is exactly
+    what the substring form could not tell apart."""
+    return [
+        n for n in ast.walk(node) if isinstance(n, ast.Call) and _callee_name(n) == callee
+    ]
+
+
+def _one_call_to(module_rel: str, fn_name: str, callee: str) -> ast.Call:
+    calls = _calls_to(_fn_node(module_rel, fn_name), callee)
+    assert len(calls) == 1, (
+        f"expected exactly ONE {callee}(...) call in {module_rel}::{fn_name}, found {len(calls)}"
+    )
+    return calls[0]
+
+
+def _kwargs_of(call: ast.Call) -> dict[str, ast.AST]:
+    return {kw.arg: kw.value for kw in call.keywords if kw.arg is not None}
+
+
 def _entrypoint_source() -> str:
     return (_ROOT / "src" / "signet_trainer" / "modal" / "entrypoint.py").read_text(
         encoding="utf-8"
@@ -855,16 +925,76 @@ def test_the_entrypoint_threads_the_slot_list_into_the_preprocess_spawn() -> Non
     assert "[(slot.column, slot.frames) for slot in cfg.conditioning.references]" in src
 
 
-def test_ltx25_preprocess_calls_the_pure_slot_encoder_and_records_it() -> None:
+def test_ltx25_preprocess_calls_the_pure_slot_encoder_in_the_right_order() -> None:
     src = _fn_source("modal/fns.py", "ltx25_preprocess")
     assert "encode_reference_slots" in src
     assert "_resolve_columns" in src and "detect_dataset_columns" in src
-    assert "free_gpu_memory_context" in src
-    assert "references=reference_records" in src
-    # ORDER: the slot encodes must sit between the canonical pass and write_provenance.
+    # ORDER: the roles refusal precedes the canonical pass; the slot encodes sit between that pass
+    # and write_provenance; write_provenance precedes the terminal Volume commit.
+    assert src.index("assert_no_upstream_reference_roles(") < src.index("preprocess_dataset(")
     assert src.index("preprocess_dataset(") < src.index("encode_reference_slots(")
     assert src.index("encode_reference_slots(") < src.index("write_provenance(")
     assert src.index("write_provenance(") < src.index("dataset_vol.commit()")
+
+
+def test_the_slot_encoder_call_passes_every_load_bearing_kwarg() -> None:
+    """AST-KEYWORD pin (verifier mutation x8). The substring form was satisfied by the
+    `from ltx_trainer.gpu_utils import free_gpu_memory_context` line one row above, so dropping the
+    KWARG went unnoticed -- and without it every slot's `compute_latents` reloads the VAE with the
+    previous one still resident."""
+    call = _one_call_to("modal/fns.py", "ltx25_preprocess", "encode_reference_slots")
+    kwargs = _kwargs_of(call)
+
+    ctx = kwargs.get("free_gpu_memory_context")
+    assert ctx is not None, (
+        "encode_reference_slots(...) must be passed free_gpu_memory_context= : every per-slot "
+        "compute_latents reloads the VAE, and upstream wraps its own reference pass for exactly "
+        "this reason (process_dataset.py:186)"
+    )
+    assert getattr(ctx, "id", None) == "free_gpu_memory_context", (
+        "free_gpu_memory_context= must be upstream's own context manager, not None or a stand-in"
+    )
+
+    # the rest of the load-bearing kwargs, by NAME and by VALUE where the value is the whole point
+    # (ast.unparse normalizes quoting, hence the single quotes in the expected strings)
+    assert ast.unparse(kwargs["main_media_column"]) == "dataset_roles['video']", (
+        "main_media_column= must be the RESOLVED target video column: compute_latents names its "
+        "outputs after it, so a wrong value un-pairs every sample rather than failing"
+    )
+    assert ast.unparse(kwargs["slots"]) == "reference_slots"
+    assert ast.unparse(kwargs["output_root"]) == "output_dir"
+    assert ast.unparse(kwargs["overwrite"]) == "overwrite"
+    assert "target_buckets" in kwargs and "model_path" in kwargs
+
+
+def test_the_provenance_call_records_the_slot_list() -> None:
+    """AST-KEYWORD pin (verifier mutation x9). The substring `references=reference_records` was
+    satisfied by the `assert_output_dir_ready_for_ltx25_encode(...)` call further up, so dropping
+    it from `write_provenance` went unnoticed -- and a cache encoded WITH slots would then be
+    stamped as slot-less, which `assert_cache_provenance` refuses at the next train run."""
+    call = _one_call_to("modal/fns.py", "ltx25_preprocess", "write_provenance")
+    kwargs = _kwargs_of(call)
+    assert "references" in kwargs, (
+        "write_provenance(...) must record the slot list: without it the cache is stamped "
+        "slot-less and assert_cache_provenance refuses the very run that produced it"
+    )
+    assert ast.unparse(kwargs["references"]) == "reference_records"
+    assert ast.unparse(kwargs["ltx_generation"]) == "'2.5'"
+
+    # the same value must reach the pre-encode mixed-cache gate, or a re-encode refuses itself
+    gate = _one_call_to(
+        "modal/fns.py", "ltx25_preprocess", "assert_output_dir_ready_for_ltx25_encode"
+    )
+    assert ast.unparse(_kwargs_of(gate)["references"]) == "reference_records"
+
+
+def test_ltx25_preprocess_refuses_an_upstream_reference_role_before_encoding() -> None:
+    """The refusal must be CALLED, and called before the canonical pass -- the pure function
+    existing is not the same as it running."""
+    call = _one_call_to("modal/fns.py", "ltx25_preprocess", "assert_no_upstream_reference_roles")
+    assert ast.unparse(call.args[0]) == "dataset_roles"
+    src = _fn_source("modal/fns.py", "ltx25_preprocess")
+    assert src.index("assert_no_upstream_reference_roles(") < src.index("preprocess_dataset(")
 
 
 def test_ltx25_train_builds_the_slot_dataset_and_lifts_the_ic_lora_refusal() -> None:
@@ -878,6 +1008,33 @@ def test_ltx25_train_builds_the_slot_dataset_and_lifts_the_ic_lora_refusal() -> 
     # the 2.3 clip-aligned preflight must NOT be CALLED here (it refuses ref_f != tgt_f, which is
     # the normal shape for an image reference against a clip target)
     assert "assert_paired_reference(" not in src
+
+
+def test_ltx25_train_preflights_every_slot_not_just_the_first() -> None:
+    """AST pin on the LOOP (verifier mutation x7). Nothing pinned that the preflight covers every
+    slot: `_reference_sources[:1]` preflighted slot 1 and passed the whole suite, so a slot-2/3
+    geometry mismatch would have reached the training loop."""
+    node = _fn_node("modal/fns.py", "ltx25_train")
+    loops = [
+        n
+        for n in ast.walk(node)
+        if isinstance(n, ast.For) and "_reference_sources" in ast.unparse(n.iter)
+    ]
+    assert len(loops) == 1, f"expected ONE preflight loop over _reference_sources, found {len(loops)}"
+    loop = loops[0]
+
+    # the iterable must be the WHOLE tuple: enumerate(_reference_sources), never a slice of it
+    assert isinstance(loop.iter, ast.Call) and _callee_name(loop.iter) == "enumerate"
+    iterated = loop.iter.args[0]
+    assert isinstance(iterated, ast.Name) and iterated.id == "_reference_sources", (
+        "the preflight must iterate the whole _reference_sources tuple; "
+        f"got {ast.unparse(iterated)!r} -- a slice preflights only some slots"
+    )
+
+    # ...and the body must actually preflight
+    assert _calls_to(loop, "assert_reference_slot_latents"), (
+        "the loop body must call assert_reference_slot_latents for each slot"
+    )
 
 
 def test_the_source_registry_carries_every_slot_dir() -> None:

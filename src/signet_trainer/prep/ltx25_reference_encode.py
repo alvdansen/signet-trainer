@@ -49,7 +49,7 @@ same posture as the a2v zero-audio guard, ``modal/fns.py:264-278``).
 from __future__ import annotations
 
 import contextlib
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -57,14 +57,70 @@ from signet_trainer.conditioning.strategy import MAX_REFERENCE_SLOTS, REFERENCE_
 
 __all__ = [
     "TARGET_LATENTS_DIR",
+    "UPSTREAM_REFERENCE_ROLES",
+    "assert_no_upstream_reference_roles",
     "encode_reference_slots",
     "reference_slot_records",
     "slot_latents_dir",
 ]
 
+#: Upstream roles whose canonical encode writes into a directory an ORDERED SLOT also owns.
+#: ``reference_video`` -> ``reference_latents/`` is slot 1's dir exactly
+#: (``process_dataset.py:175-201`` at v1.2.0); ``reference_audio`` is listed with it because the
+#: ordered slot list owns the whole reference surface on this arm and a half-refusal invites the
+#: same question again on the next role.
+#:
+#: NOT listed, deliberately: ``audio``, ``video_mask``, ``audio_mask``. Their canonical outputs
+#: (``audio_latents/``, ``video_masks/``, ``audio_masks/``) collide with no slot dir, so refusing
+#: them would reject a dataset that legitimately shares one ``metadata.jsonl`` with a 2.3 workflow
+#: -- a false positive, not a closed failure.
+UPSTREAM_REFERENCE_ROLES: tuple[str, ...] = ("reference_video", "reference_audio")
+
 #: The target-latent dir the canonical ``preprocess_dataset`` pass writes, and the count every slot
 #: dir is compared against. Upstream's own convention (``process_dataset.py`` convention table).
 TARGET_LATENTS_DIR = "latents"
+
+
+def assert_no_upstream_reference_roles(roles: Mapping[str, str]) -> None:
+    """Refuse a dataset that carries an upstream reference ROLE while ordered slots are configured.
+
+    The schema already refuses a role NAME as a slot column. This is the other half, and it is a
+    property of the DATASET rather than of the config, so it can only be checked container-side:
+
+    ``metadata.jsonl`` may carry ``reference_video`` (or its ``ref_media_path`` alias) as a column
+    that is NOT one of the slots. Upstream's convention-based detection then encodes it during the
+    canonical ``preprocess_dataset`` pass, at the TARGET buckets, into ``<root>/reference_latents/``
+    -- which is **slot 1's directory**. With ``overwrite=False`` slot 1's own ``compute_latents``
+    subsequently SKIPS every already-present ``.pt`` (``_is_done``, ``process_videos.py:493-496``),
+    so the per-slot count guard sees equal counts and passes, and ``write_provenance`` stamps
+    ``ref_1`` over ``reference_video``'s latents. The run then trains slot 1 on the wrong media with
+    nothing anywhere reporting it.
+
+    For an F=25 target the collision is loud instead (a 1-frame PNG against the target buckets
+    raises "No resolution buckets have <= 1 frames"), but for the F=1 image targets this feature
+    exists for it is silent. Refused here: before the canonical pass, before any encode, before any
+    Volume commit.
+
+    Args:
+        roles: upstream's own ``role -> column`` map, from
+            ``_resolve_columns(detect_dataset_columns(metadata_path), "media_path", "caption")``.
+    """
+    offenders = [(role, roles[role]) for role in UPSTREAM_REFERENCE_ROLES if role in roles]
+    if not offenders:
+        return
+    named = ", ".join(f"{column!r} (role {role!r})" for role, column in offenders)
+    raise RuntimeError(
+        f"the dataset carries upstream reference-role column(s) {named} while "
+        f"conditioning.references declares ordered slots. Upstream's canonical preprocess_dataset "
+        f"pass detects those roles BY NAME and encodes them itself -- 'reference_video' lands in "
+        f"<root>/reference_latents/, which is ordered slot 1's OWN directory. Slot 1's per-slot "
+        f"encode would then skip every already-written .pt (overwrite=False), the per-slot count "
+        f"guard would see equal counts and pass, and PROVENANCE.json would record slot 1's column "
+        f"over another column's latents -- training the first reference on the wrong media, "
+        f"silently, for an F=1 target. Rename the column to a slot column (e.g. 'ref_1'), remove "
+        f"it from metadata.jsonl, or drop conditioning.references and use the 2.3 "
+        f"single-reference surface."
+    )
 
 
 def slot_latents_dir(index: int) -> str:
