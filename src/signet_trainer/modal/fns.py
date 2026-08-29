@@ -7867,12 +7867,13 @@ def _wan_cold_path_probe(where: str, musubi_root: str) -> str:
     The subprocess-runner equivalent of ``_qwen_edit_cold_path_probe``: there is no ``import
     diffusers`` to check here because signet does not call into musubi as a library — it EXECUTES
     it — so the honest cold-path check is that the three scripts exist at the CWD this stage will
-    use and that ``accelerate`` is on PATH.
+    use, that the package they re-export is importable, and that ``accelerate`` is on PATH.
 
     Cheap and worth it: an unpinned/renamed upstream layout otherwise surfaces as
     ``python: can't open file 'wan_cache_latents.py'`` in a metered container, after the A100 is
     already billing, and reads as a signet bug rather than a checkout one.
     """
+    import importlib.util  # noqa: PLC0415
     import shutil  # noqa: PLC0415
     from pathlib import Path as _Path  # noqa: PLC0415
 
@@ -7894,17 +7895,30 @@ def _wan_cold_path_probe(where: str, musubi_root: str) -> str:
             f"may be too. Aborting before any weight is touched — do NOT 'fix' this by searching "
             f"for the scripts, re-pin MUSUBI_TUNER_COMMIT_SHA in modal/app.py."
         )
+    # The three scripts EXISTING is a weaker check than it reads at the pinned SHA, and the gap it
+    # leaves is exactly the one that shipped: upstream moved to a src layout, so each root
+    # ``wan_*.py`` is a ONE-LINE re-export of ``musubi_tuner.*``. A clone with no install satisfies
+    # the ``is_file()`` check above and then dies with ModuleNotFoundError from inside the
+    # subprocess, on a billing A100. ``find_spec`` asks the cheap question here instead — stdlib
+    # only, which this container requires (see ``_wan_require_backend``).
+    if importlib.util.find_spec("musubi_tuner") is None:
+        raise RuntimeError(
+            f"[{where}] musubi_tuner is not importable: the root wan_*.py scripts at the pinned "
+            f"SHA are one-line re-exports of musubi_tuner.*, so the ``pip install -e .`` step did "
+            f"not take. Fix wan_musubi_image and rebuild."
+        )
     launcher = shutil.which("accelerate")
     if launcher is None:
         raise RuntimeError(
             f"[{where}] 'accelerate' is not on PATH in this container. musubi's training entry "
             f"point is launched as ``accelerate launch`` (train_kohya.py:131); it arrives via "
-            f"musubi's own requirements.txt, so its absence means that install step did not take. "
+            f"``accelerate==1.6.0`` in musubi's pyproject.toml (the ``pip install -e .`` step in "
+            f"wan_musubi_image), so its absence means that install did not take. "
             f"Fix the image (modal/app.wan_musubi_image) and rebuild — T-03-SC."
         )
     line = (
         f"[{where}] cold-path OK — musubi checkout at {musubi_root} carries all "
-        f"{len(scripts)} entry point(s); accelerate at {launcher}"
+        f"{len(scripts)} entry point(s) and an importable musubi_tuner; accelerate at {launcher}"
     )
     print(line)
     return line
