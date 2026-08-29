@@ -54,6 +54,16 @@ _PRECOMPUTED_SOURCE_OUTPUT_KEYS: dict[str, str] = {
     "latents": "latent_conditions",
     "conditions": "text_conditions",
     "reference_latents": "ref_latent_conditions",
+    # LTX-2.5 Stage 1.5 ORDERED multi-reference: slots 2 and 3. The dir names are fixed BY INDEX
+    # (conditioning/strategy.py::REFERENCE_LATENT_DIRS) and the keys are the parallel entries of
+    # REFERENCE_BATCH_KEYS -- this dict must stay an ``ast.literal_eval``-able LITERAL
+    # (tests/test_h3_preprocess_wiring.py parses it without importing this module), which is
+    # precisely why a per-slot configurable ``latents_dir`` was refused at the schema instead.
+    # Registered exactly like ``reference_latents``: paired by rel path, video-VAE latents of the
+    # same ``{"latents": [C,F,H,W], ...}`` dict shape, so BOTH are also in
+    # ``data/precomputed.py::_VIDEO_LATENT_SOURCE_DIRS``.
+    "reference_latents_2": "ref_latent_conditions_2",
+    "reference_latents_3": "ref_latent_conditions_3",
     # Inpaint (Phase 9, GATE-SPEC rev 2): the signet-native mask-encode source (data/mask_encode.py).
     # The dir name "video_masks" deliberately contains NO "latent" substring, so PrecomputedDataset's
     # ``"latent" in dir_name`` branch never fires — the bare float32 [F_lat, H_lat, W_lat] {0,1}
