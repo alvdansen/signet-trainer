@@ -1178,7 +1178,14 @@ def train(config_yaml: str) -> None:
     _text_context = TEXT_CONTEXT_PRE
     if config.training.apply_text_connector:
         _text_connector, _emb_processor = build_text_connector(
-            checkpoint_path, text_encoder_path, device=device, dtype=torch.bfloat16
+            checkpoint_path,
+            text_encoder_path,
+            # 2.3 checkpoints are monolithic: the projections ride with the transformer, so
+            # embedding_weight_paths resolves them from model_id alone. (The 2.3 pin's loader does
+            # not even take gemma_model_path — build_text_connector inspects and branches.)
+            projections_path=None,
+            device=device,
+            dtype=torch.bfloat16,
         )
         _text_additive_mask_fn = upstream_additive_mask()
         _text_context = TEXT_CONTEXT_POST
@@ -1530,8 +1537,23 @@ def ltx25_train(config_yaml: str) -> None:
     _text_additive_mask_fn = None
     _text_context = TEXT_CONTEXT_PRE
     if config.training.apply_text_connector:
+        # A SPLIT pack keeps the text projections in the PACKED text-encoder safetensors, not in
+        # the transformer. Two config shapes are legal and the schema guarantees one of them here:
+        # model.text_encoder_id already names that packed file (the live 2.5 configs), in which case
+        # embedding_weight_paths derives the pair itself and this stays None; or it names the Gemma
+        # root dir, in which case ltx25.text_encoder_projections_path names the packed file and is
+        # resolved under WEIGHTS_DIR exactly like video_vae_path. Refused at config load otherwise.
+        _projections_path = (
+            _resolve_under_weights(config.ltx25.text_encoder_projections_path)
+            if config.ltx25.text_encoder_projections_path
+            else None
+        )
         _text_connector, _emb_processor = build_text_connector(
-            checkpoint_path, text_encoder_path, device=device, dtype=torch.bfloat16
+            checkpoint_path,
+            text_encoder_path,
+            projections_path=_projections_path,
+            device=device,
+            dtype=torch.bfloat16,
         )
         _text_additive_mask_fn = upstream_additive_mask()
         _text_context = TEXT_CONTEXT_POST

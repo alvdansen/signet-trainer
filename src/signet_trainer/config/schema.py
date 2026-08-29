@@ -535,6 +535,22 @@ class Ltx25Config(_Base):
         "model_id with no override, and this design moves that failure off a metered "
         "container. Refused (must stay None) when checkpoint_layout == 'monolith'.",
     )
+    text_encoder_projections_path: str | None = Field(
+        default=None,
+        description="Split layout ONLY, and read ONLY when training.apply_text_connector is true: "
+        "the PACKED text-encoder .safetensors under WEIGHTS_DIR that carries the LTX-2.5 text "
+        "projections (upstream ships them as "
+        "text_encoders/gemma4-12b-with-proj-ltx-2.5-bf16.safetensors). A split pack keeps those "
+        "weights OUT of the transformer file, so ltx_trainer.model_loader.embedding_weight_paths "
+        "must be handed the pair (transformer, packed-text-encoder) — and it REFUSES to guess: "
+        "given a split transformer and a Gemma ROOT DIRECTORY it raises "
+        "(model_loader.py:107-114). Leave this None when model.text_encoder_id ALREADY names that "
+        "packed .safetensors (the shape the live 2.5 configs use) — the pair is then derived from "
+        "it directly, exactly as upstream does. Set it only when model.text_encoder_id names a "
+        "Gemma root DIRECTORY, which upstream still wants as gemma_model_path for the "
+        "hidden_size / num_hidden_layers read. Refused (must stay None) when checkpoint_layout == "
+        "'monolith': a monolith carries its projections with the transformer.",
+    )
     audio_vae_path: str | None = Field(
         default=None,
         description="Split layout ONLY, and a2v-on-2.5 is OUT OF SCOPE for Stage 1 — this field "
@@ -3104,6 +3120,43 @@ class SignetConfig(_Base):
                 "inside it, and ltx_trainer.model_loader.resolve_video_vae_path raises ValueError "
                 "with no override (LTX25_UPSTREAM_DIFF.md §C). Set ltx25.video_vae_path or "
                 "checkpoint_layout: monolith."
+            )
+        # LTX-2.5 — the text connector's PROJECTIONS source on a split pack. Same fail-fast shape
+        # as the video_vae_path guard above and for the same reason: upstream's
+        # embedding_weight_paths REFUSES to guess (model_loader.py:107-114 raises when handed a
+        # split transformer plus a Gemma root DIRECTORY, because the projections live in the packed
+        # text-encoder file). Without this the flag would die at the connector build — AFTER the 22B
+        # transformer load, on the metered A100, post-approval. Only checked when the flag is on:
+        # with it off nothing reads these weights, and every existing config stays valid.
+        if (
+            self.training.apply_text_connector
+            and self.model.ltx_generation == "2.5"
+            and self.ltx25.checkpoint_layout == "split"
+            and self.ltx25.text_encoder_projections_path is None
+            and not str(self.model.text_encoder_id or "").endswith(".safetensors")
+        ):
+            raise ValueError(
+                "training.apply_text_connector is True on a SPLIT LTX-2.5 pack, but neither "
+                f"model.text_encoder_id ({self.model.text_encoder_id!r}) names a packed "
+                ".safetensors nor is ltx25.text_encoder_projections_path set. A split pack keeps "
+                "the text projections in the packed text-encoder file (upstream ships "
+                "text_encoders/gemma4-12b-with-proj-ltx-2.5-bf16.safetensors), and "
+                "ltx_trainer.model_loader.embedding_weight_paths raises rather than guess when "
+                "given a split transformer and a Gemma root directory (model_loader.py:107-114). "
+                "Point model.text_encoder_id at the packed .safetensors, or set "
+                "ltx25.text_encoder_projections_path to it and keep the root dir as the encoder id."
+            )
+        # A monolith needs no override — its projections ride with the transformer, so a value here
+        # would be a knob nothing reads (same discipline as video_vae_path's monolith refusal).
+        if (
+            self.ltx25.checkpoint_layout == "monolith"
+            and self.ltx25.text_encoder_projections_path is not None
+        ):
+            raise ValueError(
+                "ltx25.text_encoder_projections_path is set while ltx25.checkpoint_layout is "
+                "'monolith': a monolithic checkpoint carries its text projections with the "
+                "transformer, so embedding_weight_paths reads them from model_id alone and this "
+                "value would never be used. Remove it or set checkpoint_layout: split."
             )
         # LTX-2.5 Stage 1 — in-loop sampling refusal (issue #53 D1 deferred to Stage 2). A
         # config-load-time refusal, not just an entrypoint gap, because validation.in_loop_sampling

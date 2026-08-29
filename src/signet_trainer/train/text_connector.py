@@ -82,6 +82,7 @@ def apply_text_connector(
     text_conditions: Mapping[str, Any],
     create_embeddings: CreateEmbeddings,
     *,
+    device: Any = None,
     to_additive_mask: Callable[[torch.Tensor, torch.dtype], torch.Tensor] | None = None,
 ) -> dict[str, Any]:
     """Return a NEW ``text_conditions`` dict with the connector applied (mirrors trainer.py:367-386).
@@ -96,6 +97,16 @@ def apply_text_connector(
             LTX-2.5 hero cache does: ``[1024, 2048]``). A legacy cache carrying only ``prompt_embeds``
             is handled exactly as upstream does: the one tensor feeds BOTH modalities.
         create_embeddings: ``EmbeddingsProcessor.create_embeddings`` (or a CPU stub).
+        device: where the connector's weights live. REQUIRED in practice on the Modal path and the
+            reason this argument exists: signet's batches arrive on the CPU
+            (``data/precomputed.py:333`` loads ``map_location="cpu"``; ``train/loop.py`` hands the
+            raw DataLoader batch to the step), and it is the STRATEGY that does the
+            ``.to(device, dtype)`` — which runs AFTER this. Upstream never meets that mismatch
+            because its dataloader is ``Accelerator.prepare``d (``trainer.py:695``), so
+            ``batch["conditions"]`` is already on device when ``_training_step`` reads it. Mirroring
+            the call without that premise would put CPU tensors into CUDA connector weights and
+            RuntimeError on step 1. ``None`` leaves the tensors where they are (the CPU tests and
+            the dry-run, which are CPU/CPU end to end).
         to_additive_mask: override for the mask conversion; ``None`` uses the local mirror above. The
             mask is always built in ``video_features.dtype``, which is what upstream does
             (trainer.py:380).
@@ -136,6 +147,15 @@ def apply_text_connector(
     if mask.dim() == 1:
         mask = mask.unsqueeze(0)
 
+    # Onto the connector's device BEFORE the forward — see the ``device`` arg's docstring. dtype is
+    # deliberately left alone: the cache is already the checkpoint's dtype, and the strategy's own
+    # ``.to(device, dtype)`` still runs afterwards on whatever comes back.
+    if device is not None:
+        video_features = video_features.to(device)
+        if audio_features is not None:
+            audio_features = audio_features.to(device)
+        mask = mask.to(device)
+
     convert = to_additive_mask if to_additive_mask is not None else convert_to_additive_mask
     additive_mask = convert(mask, video_features.dtype)
     # DELIBERATE DEVIATION from upstream's bare call (trainer.py:381), numerically identical and
@@ -168,6 +188,7 @@ def build_text_connector(
     checkpoint_path: str,
     text_encoder_path: str | None,
     *,
+    projections_path: str | None = None,
     device: str = "cuda",
     dtype: Any = None,
 ) -> tuple[CreateEmbeddings, Any]:
@@ -188,10 +209,26 @@ def build_text_connector(
 
       * 2.3 pin d6053703: ``load_embeddings_processor(checkpoint_path, device, dtype)``
       * 2.5 pin v1.2.0:   ``load_embeddings_processor(checkpoint_path, gemma_model_path, device,
-        dtype)`` with ``checkpoint_path = embedding_weight_paths(transformer_path,
-        text_encoder_path)`` — for a 2.5 SPLIT pack that returns a PAIR, because the text
-        projections live in the packed text-encoder safetensors, not the transformer
-        (model_loader.py:95-115).
+        dtype)``, where ``checkpoint_path`` is the WEIGHT FILES holding the embeddings-processor
+        parameters and ``gemma_model_path`` is only read for the text encoder's hidden_size /
+        num_hidden_layers when sizing the feature-extractor projections (model_loader.py:351-366).
+
+    Where the projections live, and the two config shapes both supported here:
+
+      * A 2.5 SPLIT pack keeps them in the PACKED text-encoder safetensors
+        (``text_encoders/gemma4-12b-with-proj-ltx-2.5-bf16.safetensors``), NOT in the transformer,
+        so the weights argument must be the PAIR ``(transformer, packed)``.
+      * When ``model.text_encoder_id`` already names that packed file — the shape the live 2.5
+        configs use — ``embedding_weight_paths(transformer, packed)`` derives the pair itself
+        (``is_safetensors_file`` -> True, model_loader.py:107-108) and nothing else is needed.
+      * When it names a Gemma ROOT DIRECTORY — the shape the shipped example config uses — upstream
+        REFUSES to guess and raises (model_loader.py:109-114). ``projections_path``
+        (``ltx25.text_encoder_projections_path``, resolved under WEIGHTS_DIR) supplies the packed
+        file explicitly; ``gemma_model_path`` stays the root dir, which is exactly what upstream
+        wants it for. The config layer refuses that combination with the flag on and no
+        ``projections_path`` at CONFIG LOAD, so this never fails on a metered container.
+      * A MONOLITH carries them with the transformer: ``embedding_weight_paths`` returns the single
+        path and ``projections_path`` must stay None (also refused at config load).
 
     ``create_embeddings`` itself is byte-identical at both pins (embeddings_processor.py:69-94).
     """
@@ -208,12 +245,24 @@ def build_text_connector(
         if text_encoder_path is None:
             raise RuntimeError(
                 "[text_connector] this ltx-trainer pin's load_embeddings_processor requires "
-                "gemma_model_path, but no text_encoder path was resolved. Set "
-                "model.text_encoder_id (the packed Gemma-4 safetensors for a 2.5 split pack)."
+                "gemma_model_path, but no text_encoder path was resolved. Set model.text_encoder_id "
+                "to the Gemma-4 root directory or to the packed text-encoder .safetensors; on a "
+                "SPLIT 2.5 pack whose text_encoder_id is the root directory, also set "
+                "ltx25.text_encoder_projections_path to the packed file that carries the "
+                "projections."
             )
-        from ltx_trainer.model_loader import embedding_weight_paths  # noqa: PLC0415
+        if projections_path is not None:
+            # Explicit split-pack pair: the transformer holds no text projections, the packed
+            # text-encoder file does. gemma_model_path stays whatever the config named, because
+            # upstream reads it only for the encoder's hidden_size / num_hidden_layers.
+            weight_paths: Any = (str(checkpoint_path), str(projections_path))
+        else:
+            from ltx_trainer.model_loader import embedding_weight_paths  # noqa: PLC0415
 
-        weight_paths = embedding_weight_paths(checkpoint_path, text_encoder_path)
+            # Derives the same pair when text_encoder_path IS the packed .safetensors, and returns
+            # the transformer alone for a monolith. It RAISES for a split transformer + root dir —
+            # a case the config layer already refused, so reaching it means the guard was bypassed.
+            weight_paths = embedding_weight_paths(checkpoint_path, text_encoder_path)
         processor = load_embeddings_processor(
             checkpoint_path=weight_paths,
             gemma_model_path=text_encoder_path,
@@ -224,8 +273,12 @@ def build_text_connector(
         processor = load_embeddings_processor(
             checkpoint_path=checkpoint_path, device="cpu", dtype=dtype
         )
-    processor.to(device)
+    # DROP THE FEATURE EXTRACTOR FIRST, then move (upstream does the reverse, trainer.py:431-434 —
+    # it has no 44GB neighbour on the card). The cache is already post-extractor, so the extractor's
+    # aggregate projections are dead weight; moving them onto a GPU that is already holding the 22B
+    # transformer is a transit spike this arm cannot afford.
     processor.feature_extractor = None  # trainer.py:434 — the cache is already post-extractor.
+    processor.to(device)
     # Frozen, explicitly. These weights are never trained and never enter the optimizer (signet's
     # build_optimizer walks the MODEL's parameters, and this module is not part of it), so marking
     # them here only stops autograd from retaining activations for a backward that will never come.

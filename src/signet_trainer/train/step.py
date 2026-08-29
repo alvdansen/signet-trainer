@@ -309,6 +309,10 @@ def training_step(
             "text_conditions": apply_text_connector(
                 batch["text_conditions"],
                 text_connector,
+                # The batch is on the CPU here (PrecomputedDataset loads map_location="cpu") and the
+                # strategy's own .to(device, dtype) runs AFTER this call — so the move has to happen
+                # inside apply_text_connector, or CPU tensors meet CUDA connector weights on step 1.
+                device=device,
                 to_additive_mask=text_additive_mask_fn,
             ),
         }

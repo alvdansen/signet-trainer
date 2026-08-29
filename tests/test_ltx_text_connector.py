@@ -120,6 +120,15 @@ def _left_padded(n_text: int, n_valid: int, dim: int) -> tuple[torch.Tensor, tor
 
 
 def test_the_connector_preserves_shape_and_count_and_flips_the_padding_side() -> None:
+    """The LAYOUT CONTRACT the plumbing must honour, proven against the CPU stub.
+
+    Honest about what it is. The real reorder is UPSTREAM's ``_compute_right_pad_order``
+    (embeddings_processor.py:23-38) and that code is not in this repo, so this cannot be a proof of
+    it. ``CpuStubEmbeddingsProcessor`` reproduces its layout behaviour so the wiring is exercisable
+    off-GPU; what is pinned here is that ``apply_text_connector`` hands the processor a
+    faithfully-built additive mask and returns whatever the processor gives back, in the shape the
+    strategies then consume.
+    """
     feats, mask = _left_padded(8, 3, 4)
     assert int(mask[0, 0]) == 0 and int(mask[0, -1]) == 1, "the fixture must be LEFT padded"
 
@@ -452,3 +461,317 @@ def test_the_dryrun_exercises_the_flag_and_is_inert_at_the_default() -> None:
 
     on = load_config_from_text(_yaml_with_flag(_CONFIGS / "ltx23_ic_lora.example.yaml", True))
     assert_text_connector_dryrun(on)  # asserts shape / count / padding side; raises on regression
+
+
+# ==================================================================================================
+# 7. M1 — the connector's device (batches arrive on the CPU; the connector is on the GPU)
+# ==================================================================================================
+
+
+class _DeviceRecordingProcessor:
+    """Records the device the features arrived on, and answers back on the CPU.
+
+    Answering on the CPU regardless keeps the rest of the pipeline runnable on a CPU-only box while
+    the INPUT device is still observed — which is the thing that was wrong.
+    """
+
+    def __init__(self) -> None:
+        self.seen_device: torch.device | None = None
+
+    def create_embeddings(self, video_features, audio_features, additive_attention_mask):  # noqa: ANN001
+        self.seen_device = video_features.device
+        b, s_, d_ = video_features.shape
+        # Built from SHAPE, not from the incoming data: a meta tensor has no data to copy, and the
+        # point of this stub is to observe the input device, not to compute anything.
+        return (torch.zeros(b, s_, d_), None, torch.ones(b, s_, dtype=torch.int64))
+
+
+def test_the_features_are_moved_onto_the_connectors_device_before_the_forward() -> None:
+    """MUTATION TARGET: drop the ``.to(device)`` in apply_text_connector and this fails.
+
+    signet's batches are CPU (``data/precomputed.py`` loads ``map_location="cpu"``) and the
+    strategy's own ``.to(device, dtype)`` runs AFTER the connector — so without this move the very
+    first step of a flag-on run puts CPU tensors into CUDA connector weights. ``meta`` stands in for
+    ``cuda`` so the test runs on a CPU-only box: what matters is that the tensors are moved to the
+    device the caller named, whatever it is.
+    """
+    feats, mask = _left_padded(8, 3, 4)
+    rec = _DeviceRecordingProcessor()
+    apply_text_connector(
+        {"video_prompt_embeds": feats, "prompt_attention_mask": mask},
+        rec.create_embeddings,
+        device="meta",
+    )
+    assert rec.seen_device is not None
+    assert rec.seen_device.type == "meta", (
+        f"the connector received features on {rec.seen_device} but was told the weights live on "
+        "'meta'. On Modal that is CPU features meeting CUDA connector weights -> RuntimeError on "
+        "step 1 of a metered run."
+    )
+
+
+def test_device_None_leaves_the_tensors_where_they_are() -> None:
+    """The CPU tests and the dry-run are CPU/CPU end to end; None must not move anything."""
+    feats, mask = _left_padded(8, 3, 4)
+    rec = _DeviceRecordingProcessor()
+    apply_text_connector(
+        {"video_prompt_embeds": feats, "prompt_attention_mask": mask}, rec.create_embeddings
+    )
+    assert rec.seen_device.type == "cpu"
+
+
+def test_training_step_passes_its_device_into_the_connector() -> None:
+    """AST pin: the ``device=device`` keyword on the ``apply_text_connector`` call."""
+    fn = _function_def(_STEP, "training_step")
+    calls = [
+        n
+        for n in ast.walk(fn)
+        if isinstance(n, ast.Call)
+        and isinstance(n.func, ast.Name)
+        and n.func.id == "apply_text_connector"
+    ]
+    assert len(calls) == 1, f"expected 1 apply_text_connector call, found {len(calls)}"
+    kw = {k.arg: k.value for k in calls[0].keywords}
+    assert "device" in kw, (
+        "training_step calls apply_text_connector without device= — the batch is on the CPU and the "
+        "connector is on the GPU; the strategy's .to(device) runs afterwards and is too late."
+    )
+    assert isinstance(kw["device"], ast.Name) and kw["device"].id == "device", (
+        "the device= argument must be training_step's own `device` parameter, not a literal."
+    )
+
+
+# ==================================================================================================
+# 8. M2 — where a 2.5 SPLIT pack's text projections come from
+# ==================================================================================================
+
+
+_LTX25_EXAMPLE = _CONFIGS / "ltx25_train.example.yaml"
+_PACKED_TE = "ltx-2.5/text_encoders/gemma4-12b-with-proj-ltx-2.5-bf16.safetensors"
+
+
+def _split_25_yaml(**overrides) -> str:
+    """The shipped 2.5 example, forced to the SPLIT layout the live 08-29 pack actually is."""
+    data = yaml.safe_load(_LTX25_EXAMPLE.read_text(encoding="utf-8"))
+    data.setdefault("ltx25", {})
+    data["ltx25"]["checkpoint_layout"] = "split"
+    data["ltx25"].setdefault("video_vae_path", "ltx-2.5/vae/ltx-2.5-video-vae-bf16.safetensors")
+    for key, value in overrides.items():
+        if key == "text_encoder_id":
+            data["model"]["text_encoder_id"] = value
+        elif key == "apply_text_connector":
+            data.setdefault("training", {})["apply_text_connector"] = value
+        else:
+            data["ltx25"][key] = value
+    return yaml.safe_dump(data, sort_keys=False)
+
+
+def test_a_split_pack_with_a_gemma_directory_is_refused_at_config_load() -> None:
+    """Fail-fast, off the metered container.
+
+    ``embedding_weight_paths`` REFUSES to guess: a split transformer plus a Gemma ROOT DIRECTORY
+    raises upstream (model_loader.py:107-114), because the projections live in the packed
+    text-encoder file. Without this guard the flag would die at the connector build — after the 22B
+    transformer load, on the A100, post-approval.
+    """
+    with pytest.raises(ValueError, match="text_encoder_projections_path"):
+        load_config_from_text(_split_25_yaml(apply_text_connector=True))
+
+
+def test_the_same_split_config_loads_fine_with_the_flag_off() -> None:
+    """No false refusal: with the flag off nothing reads those weights."""
+    cfg = load_config_from_text(_split_25_yaml())
+    assert cfg.ltx25.checkpoint_layout == "split"
+    assert cfg.training.apply_text_connector is False
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        # Shape A — the live 08-29 configs: text_encoder_id IS the packed .safetensors.
+        {"text_encoder_id": _PACKED_TE},
+        # Shape B — the shipped example's Gemma root dir, plus the explicit projections file.
+        {"text_encoder_projections_path": _PACKED_TE},
+    ],
+)
+def test_both_supported_split_shapes_load_with_the_flag_on(overrides: dict) -> None:
+    cfg = load_config_from_text(_split_25_yaml(apply_text_connector=True, **overrides))
+    assert cfg.training.apply_text_connector is True
+
+
+def test_a_monolith_refuses_a_projections_override() -> None:
+    """A monolith carries its projections with the transformer — the knob would never be read."""
+    data = yaml.safe_load(_LTX25_EXAMPLE.read_text(encoding="utf-8"))
+    data.setdefault("ltx25", {})["text_encoder_projections_path"] = _PACKED_TE
+    with pytest.raises(ValueError, match="text_encoder_projections_path"):
+        load_config_from_text(yaml.safe_dump(data, sort_keys=False))
+
+
+# --- the builder's own branch logic, against a fake ltx_trainer -----------------------------------
+
+
+class _FakeProcessor:
+    def __init__(self) -> None:
+        object.__setattr__(self, "events", [])
+        self.feature_extractor = object()
+
+    def __setattr__(self, name, value):  # noqa: ANN001
+        if name == "feature_extractor" and value is None:
+            self.events.append("drop_feature_extractor")
+        object.__setattr__(self, name, value)
+
+    def to(self, device):  # noqa: ANN001
+        self.events.append(f"to:{device}")
+        return self
+
+    def requires_grad_(self, flag):  # noqa: ANN001
+        self.events.append(f"requires_grad_:{flag}")
+        return self
+
+    def eval(self):
+        self.events.append("eval")
+        return self
+
+    def create_embeddings(self, *a, **k):  # noqa: ANN001, ANN002, ANN003
+        raise AssertionError("not called in these tests")
+
+
+def _install_fake_ltx_trainer(monkeypatch, *, with_gemma_arg: bool):  # noqa: ANN001
+    """Inject a minimal ``ltx_trainer.model_loader`` so the builder's branching is testable on CPU."""
+    import sys
+    import types
+
+    calls: dict = {"load": None, "ewp": []}
+    proc = _FakeProcessor()
+
+    if with_gemma_arg:
+
+        def load_embeddings_processor(checkpoint_path, gemma_model_path, device="cpu", dtype=None):  # noqa: ANN001
+            calls["load"] = {
+                "checkpoint_path": checkpoint_path,
+                "gemma_model_path": gemma_model_path,
+                "device": device,
+            }
+            return proc
+
+    else:
+
+        def load_embeddings_processor(checkpoint_path, device="cpu", dtype=None):  # noqa: ANN001
+            calls["load"] = {"checkpoint_path": checkpoint_path, "device": device}
+            return proc
+
+    def embedding_weight_paths(transformer_path, text_encoder_path):  # noqa: ANN001
+        calls["ewp"].append((transformer_path, text_encoder_path))
+        if not str(text_encoder_path).endswith(".safetensors"):
+            raise ValueError(
+                "is the transformer of a split checkpoint pack, whose text_embedding_projection "
+                "weights live in the packed text-encoder file."
+            )
+        return (str(transformer_path), str(text_encoder_path))
+
+    pkg = types.ModuleType("ltx_trainer")
+    mod = types.ModuleType("ltx_trainer.model_loader")
+    mod.load_embeddings_processor = load_embeddings_processor
+    mod.embedding_weight_paths = embedding_weight_paths
+    pkg.model_loader = mod
+    monkeypatch.setitem(sys.modules, "ltx_trainer", pkg)
+    monkeypatch.setitem(sys.modules, "ltx_trainer.model_loader", mod)
+    return calls, proc
+
+
+def test_the_builder_uses_the_explicit_pair_when_a_projections_path_is_given(monkeypatch) -> None:  # noqa: ANN001
+    from signet_trainer.train.text_connector import build_text_connector
+
+    calls, proc = _install_fake_ltx_trainer(monkeypatch, with_gemma_arg=True)
+    build_text_connector(
+        "/weights/ltx-2.5/transformer.safetensors",
+        "/weights/gemma-4-12b-it",
+        projections_path="/weights/" + _PACKED_TE,
+        device="cpu",
+        dtype=torch.bfloat16,
+    )
+    assert calls["ewp"] == [], (
+        "embedding_weight_paths must NOT be consulted when the packed file is named explicitly — it "
+        "raises for a split transformer + Gemma directory."
+    )
+    assert calls["load"]["checkpoint_path"] == (
+        "/weights/ltx-2.5/transformer.safetensors",
+        "/weights/" + _PACKED_TE,
+    )
+    assert calls["load"]["gemma_model_path"] == "/weights/gemma-4-12b-it", (
+        "gemma_model_path keeps its upstream meaning — the encoder config read, not the weights."
+    )
+    assert calls["load"]["device"] == "cpu", "the processor must be BUILT on CPU (run-6 OOM)"
+    # SHOULD: the extractor is dropped BEFORE the move, so it never transits the GPU next to the 22B.
+    assert proc.events.index("drop_feature_extractor") < proc.events.index("to:cpu"), (
+        f"feature_extractor must be dropped before .to(device); got {proc.events}"
+    )
+    assert "requires_grad_:False" in proc.events
+
+
+def test_the_builder_derives_the_pair_when_the_encoder_id_is_already_the_packed_file(  # noqa: E501
+    monkeypatch,  # noqa: ANN001
+) -> None:
+    from signet_trainer.train.text_connector import build_text_connector
+
+    packed = "/weights/" + _PACKED_TE
+    calls, _proc = _install_fake_ltx_trainer(monkeypatch, with_gemma_arg=True)
+    build_text_connector("/weights/t.safetensors", packed, device="cpu")
+    assert calls["ewp"] == [("/weights/t.safetensors", packed)]
+    assert calls["load"]["checkpoint_path"] == ("/weights/t.safetensors", packed)
+
+
+def test_the_builder_uses_the_2_3_pins_three_argument_signature(monkeypatch) -> None:  # noqa: ANN001
+    """d6053703's load_embeddings_processor has no gemma_model_path — inspected, not assumed."""
+    from signet_trainer.train.text_connector import build_text_connector
+
+    calls, _proc = _install_fake_ltx_trainer(monkeypatch, with_gemma_arg=False)
+    build_text_connector("/weights/ltx23-22b.safetensors", "/weights/gemma", device="cpu")
+    assert calls["ewp"] == []
+    assert calls["load"]["checkpoint_path"] == "/weights/ltx23-22b.safetensors"
+    assert "gemma_model_path" not in calls["load"]
+
+
+# ==================================================================================================
+# 9. SHOULD — the flag decides the recorded context, not just the write site
+# ==================================================================================================
+
+
+@pytest.mark.parametrize("arm", ["train", "ltx25_train"])
+def test_the_post_connector_marker_is_set_inside_the_flag_branch(arm: str) -> None:
+    """AST pin: ``_text_context = TEXT_CONTEXT_POST`` lives under ``if ...apply_text_connector:``.
+
+    Without this a run could write "post-connector" provenance while the flag was off (or the
+    reverse), and the sampler's --context auto would be confidently wrong.
+    """
+    fn = _function_def(_FNS, arm)
+    branches = [
+        n
+        for n in ast.walk(fn)
+        if isinstance(n, ast.If)
+        and isinstance(n.test, ast.Attribute)
+        and n.test.attr == "apply_text_connector"
+    ]
+    assert len(branches) == 1, (
+        f"{arm}: expected 1 apply_text_connector branch, found {len(branches)}"
+    )
+    branch = branches[0]
+
+    def _assigns_post(body) -> bool:  # noqa: ANN001
+        return any(
+            isinstance(node, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id == "_text_context" for t in node.targets)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "TEXT_CONTEXT_POST"
+            for stmt in body
+            for node in ast.walk(stmt)
+        )
+
+    assert _assigns_post(branch.body), (
+        f"{arm}: the TRUE branch of `if config.training.apply_text_connector:` does not set "
+        "_text_context = TEXT_CONTEXT_POST — the provenance would not track the flag."
+    )
+    assert not _assigns_post(branch.orelse), (
+        f"{arm}: the ELSE branch sets TEXT_CONTEXT_POST — a flag-off run would claim it applied the "
+        "connector."
+    )
