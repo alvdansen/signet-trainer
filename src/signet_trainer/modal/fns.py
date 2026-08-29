@@ -667,6 +667,13 @@ def train(config_yaml: str) -> None:
         should_warm_start,
         train_loop,
     )
+    from signet_trainer.train.run_provenance import write_run_provenance  # noqa: PLC0415
+    from signet_trainer.train.text_connector import (  # noqa: PLC0415
+        TEXT_CONTEXT_POST,
+        TEXT_CONTEXT_PRE,
+        build_text_connector,
+        upstream_additive_mask,
+    )
     from signet_trainer.train.validate_gate import run_validation_gate  # noqa: PLC0415
 
     from signet_trainer.config.mode_gate import validate_mode_config  # noqa: PLC0415
@@ -1159,6 +1166,51 @@ def train(config_yaml: str) -> None:
         uniform_prob=config.training.uniform_prob, std=config.training.timestep_std
     )
 
+    # ── (8c) the text-embedding connector (training.apply_text_connector, default False) ─────────
+    # Upstream applies the connector to the cached PRE-connector Gemma features inside its own
+    # training step (ltx_trainer/trainer.py:367-386) before the strategy runs; signet never did, so
+    # every LTX adapter it has trained saw pre-connector, LEFT-padded features. Built here, ONCE, on
+    # CPU then moved to the GPU (run-6 OOM discipline — see build_text_connector), and left resident
+    # for the whole run: it is frozen checkpoint weight, ~1-3GB of connector params, needed every
+    # step, and it is NOT the text encoder (Gemma is freed above; this survives that).
+    _text_connector = None
+    _text_additive_mask_fn = None
+    _text_context = TEXT_CONTEXT_PRE
+    if config.training.apply_text_connector:
+        _text_connector, _emb_processor = build_text_connector(
+            checkpoint_path, text_encoder_path, device=device, dtype=torch.bfloat16
+        )
+        _text_additive_mask_fn = upstream_additive_mask()
+        _text_context = TEXT_CONTEXT_POST
+        print(
+            "[train] text connector ARMED (training.apply_text_connector: true) — cached Gemma "
+            "features go through EmbeddingsProcessor.create_embeddings before every strategy call "
+            "(upstream trainer.py:367-386); context becomes RIGHT-padded. This adapter must be "
+            "SAMPLED post-connector.",
+            flush=True,
+        )
+    else:
+        print(
+            "[train] text connector OFF (training.apply_text_connector: false, the default) — the "
+            "cached PRE-connector features reach the transformer unchanged, matching every signet "
+            "LTX adapter trained to date. This adapter must be SAMPLED pre-connector.",
+            flush=True,
+        )
+    # Stamped BEFORE the loop and before the first commit (commit-or-vanish): a sampler resolving
+    # --context auto reads this rather than guessing which side of the flag the run was on.
+    write_run_provenance(
+        CHECKPOINTS_DIR / config.output_dir,
+        text_context=_text_context,
+        extra={
+            "family": config.model.family,
+            "ltx_generation": config.model.ltx_generation,
+            "output_dir": config.output_dir,
+            "apply_text_connector": bool(config.training.apply_text_connector),
+        },
+    )
+    if checkpoints_vol is not None:
+        checkpoints_vol.commit()
+
     # ── (9) the step-driven loop: "done" == checkpoint-step-{max_steps} committed to the Volume ─
     final_step = train_loop(
         model,
@@ -1170,6 +1222,8 @@ def train(config_yaml: str) -> None:
         config,
         checkpoints_vol,  # commit-per-save: a preemption can't vanish an uncommitted checkpoint.
         on_checkpoint=_in_loop_sample,  # OFFL-02 mid-run in-loop sample at every checkpoint boundary.
+        text_connector=_text_connector,
+        text_additive_mask_fn=_text_additive_mask_fn,
     )
     print(
         f"[train] done — reached step {final_step}/{config.training.max_steps}; final checkpoint "
@@ -1269,6 +1323,13 @@ def ltx25_train(config_yaml: str) -> None:
         build_scheduler,
         should_warm_start,
         train_loop,
+    )
+    from signet_trainer.train.run_provenance import write_run_provenance  # noqa: PLC0415
+    from signet_trainer.train.text_connector import (  # noqa: PLC0415
+        TEXT_CONTEXT_POST,
+        TEXT_CONTEXT_PRE,
+        build_text_connector,
+        upstream_additive_mask,
     )
 
     # ── (2) load + revalidate the config in-container ────────────────────────────────────────────
@@ -1457,6 +1518,50 @@ def ltx25_train(config_yaml: str) -> None:
         uniform_prob=config.training.uniform_prob, std=config.training.timestep_std
     )
 
+    # ── (7c) the text-embedding connector (training.apply_text_connector, default False) ─────────
+    # Same call shape as train()'s — the ONE difference is the loader signature. At the 2.5 pin
+    # (v1.2.0) load_embeddings_processor takes gemma_model_path and its checkpoint_path is
+    # embedding_weight_paths(transformer, text_encoder): a SPLIT pack keeps the text projections in
+    # the packed Gemma-4 safetensors, not the transformer (model_loader.py:95-115). That branch is
+    # selected by inspecting the installed signature inside build_text_connector, so the same helper
+    # serves both images. Gemma itself is never loaded on this arm (with_text_encoder=False) — the
+    # connector is loaded from the checkpoint pair and needs no text encoder at runtime.
+    _text_connector = None
+    _text_additive_mask_fn = None
+    _text_context = TEXT_CONTEXT_PRE
+    if config.training.apply_text_connector:
+        _text_connector, _emb_processor = build_text_connector(
+            checkpoint_path, text_encoder_path, device=device, dtype=torch.bfloat16
+        )
+        _text_additive_mask_fn = upstream_additive_mask()
+        _text_context = TEXT_CONTEXT_POST
+        print(
+            "[ltx25_train] text connector ARMED (training.apply_text_connector: true) — cached "
+            "Gemma-4 features go through EmbeddingsProcessor.create_embeddings before every "
+            "strategy call (upstream trainer.py:367-386); context becomes RIGHT-padded. This "
+            "adapter must be SAMPLED post-connector.",
+            flush=True,
+        )
+    else:
+        print(
+            "[ltx25_train] text connector OFF (training.apply_text_connector: false, the default) "
+            "— the cached PRE-connector features reach the transformer unchanged, matching every "
+            "signet LTX adapter trained to date. This adapter must be SAMPLED pre-connector.",
+            flush=True,
+        )
+    write_run_provenance(
+        CHECKPOINTS_DIR / config.output_dir,
+        text_context=_text_context,
+        extra={
+            "family": config.model.family,
+            "ltx_generation": config.model.ltx_generation,
+            "output_dir": config.output_dir,
+            "apply_text_connector": bool(config.training.apply_text_connector),
+        },
+    )
+    if checkpoints_vol is not None:
+        checkpoints_vol.commit()
+
     # ── (8) the step-driven loop — "done" == checkpoint-step-{max_steps} committed to the Volume ─
     final_step = train_loop(
         model,
@@ -1468,6 +1573,8 @@ def ltx25_train(config_yaml: str) -> None:
         config,
         checkpoints_vol,
         on_checkpoint=None,  # no in-loop sampler (deviation #3) — nothing to fire on checkpoint.
+        text_connector=_text_connector,
+        text_additive_mask_fn=_text_additive_mask_fn,
     )
     print(
         f"[ltx25_train] done — reached step {final_step}/{config.training.max_steps}; final "

@@ -1457,6 +1457,28 @@ class TrainingConfig(_Base):
         "Refused under model.family == 'qwen_edit', whose step path never consumes a "
         "std-bearing schedule (see SignetConfig._cross_field_checks).",
     )
+    # The LTX text-embedding connector at train time. Upstream caches PRE-connector Gemma features
+    # (process_captions.py v1.2.0:331-341, same at signet's 2.3 pin d6053703:322-330) and applies
+    # the connector INSIDE the training step (trainer.py:367-386) before the strategy runs. signet's
+    # LTX train path never called it, so every LTX LoRA signet has trained — 2.3 and 2.5, hero run
+    # included — saw pre-connector, LEFT-padded features. default=False keeps that behaviour EXACTLY
+    # (byte-identical: train/step.py's connector branch is skipped entirely), because flipping it
+    # mid-chain would break continuity with adapters already trained and with the samplers that
+    # match them. The reverse guard in SignetConfig._cross_field_checks refuses True off family
+    # 'ltx' (lean field-split — no silently-ignored config).
+    apply_text_connector: bool = Field(
+        default=False,
+        description="[LTX only] Apply the text-embedding connector to the cached Gemma features at "
+        "TRAIN time, once per batch, before the conditioning strategy — mirroring upstream "
+        "ltx_trainer/trainer.py::_training_step (:367-386). False (the default) REPRODUCES THE "
+        "HISTORICAL signet behaviour: the pre-connector cached features reach the transformer "
+        "unchanged, which is what every signet LTX adapter to date was trained on, and what its "
+        "sampler must therefore match. True MATCHES UPSTREAM TRAINING: the frozen connector from "
+        "the checkpoint is applied and the context is re-ordered to RIGHT padding "
+        "(embeddings_processor.py:23-38). Changing this changes what the adapter learns — pick it "
+        "before a fresh round, never inside a chained one. Refused under model.family != 'ltx' "
+        "(see SignetConfig._cross_field_checks).",
+    )
     scheduler: str = Field(default="cosine_with_min_lr")
     min_lr_ratio: float = Field(default=0.01, ge=0.0, le=1.0, description="flimmer template (source 0.1).")
     warmup_steps: int = Field(default=0, ge=0, description="flimmer template (source min(50, total//10)).")
@@ -3223,6 +3245,19 @@ class SignetConfig(_Base):
                 "ai-toolkit's discrete uniform grid (train/qwen_edit_step.py), NOT from "
                 "FlowMatchingSchedule, so this value would be silently ignored. Remove it (leave at "
                 "1.0) or set a family whose step path consumes it ('h3' or the LTX default)."
+            )
+        # The text-connector reverse guard (same shape as timestep_std's above): the connector is an
+        # LTX/Gemma object loaded out of an LTX checkpoint and applied by train/step.py's LTX
+        # forward driver. h3 and qwen_edit inject their own step_fn and never route through it; wan
+        # is a musubi RUNNER family whose text path signet does not own at all. A True value under
+        # any of them would be silently ignored — the #20 defect class — so it dies at config load.
+        if self.model.family != "ltx" and self.training.apply_text_connector:
+            raise ValueError(
+                f"training.apply_text_connector is True while model.family is "
+                f"{self.model.family!r}: the LTX text-embedding connector is applied by the LTX "
+                "forward driver only (train/step.py's training_step); that family injects its own "
+                "step_fn and would silently ignore this flag. Remove it (leave at false) or set "
+                "model.family: ltx."
             )
         # The family-only MODEL IDS (they live on ModelConfig — they are model IDs, not recipe
         # knobs — but are just as silently ignored under a family that reads none of them). This ran

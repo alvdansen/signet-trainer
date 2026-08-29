@@ -277,6 +277,8 @@ def train_loop(
     on_checkpoint: Any = None,
     step_fn: Any = None,
     collate_fn: Any = None,
+    text_connector: Any = None,
+    text_additive_mask_fn: Any = None,
 ) -> int:
     """Drive the step-driven loop: resume → forward/backward/step → checkpoint+commit.
 
@@ -312,6 +314,14 @@ def train_loop(
             strings and differently-shaped tensors, which the default collate would restructure;
             ``batch_size`` is LOCKED at 1 anyway, so taking the sample through untouched loses
             nothing.
+        text_connector: OPTIONAL ``EmbeddingsProcessor.create_embeddings`` callable threaded into
+            the DEFAULT LTX ``training_step`` (ignored when ``step_fn`` is injected — H3 and
+            qwen_edit bring their own forward and their own text path). Required when
+            ``config.training.apply_text_connector`` is True: a True flag with no connector would be
+            a silently-ignored knob (the #20 defect class), so it is refused below rather than
+            training a run that believes it applied the connector and did not.
+        text_additive_mask_fn: optional ``(mask, dtype) -> additive_mask`` override threaded
+            alongside it (the Modal path passes ltx_core's own ``convert_to_additive_mask``).
 
     Returns:
         The final ``global_step`` reached (== ``config.training.max_steps`` on a clean finish).
@@ -323,6 +333,22 @@ def train_loop(
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     dtype = torch.bfloat16 if t.mixed_precision == "bf16" else torch.float32
     rng = np.random.default_rng(t.seed)
+
+    # Fail-loud on the silently-ignored-knob class (#20): ``training.apply_text_connector: true``
+    # only does anything if the caller actually BUILT the connector and handed it in. A True flag
+    # reaching a loop with no connector — or a loop running someone else's injected step_fn, which
+    # never reads this argument — would train a full metered round on pre-connector features while
+    # the config says otherwise. Die here, before the first step.
+    if getattr(t, "apply_text_connector", False) and (text_connector is None or step_fn is not None):
+        raise RuntimeError(
+            "[train_loop] training.apply_text_connector is True but the LTX text connector was not "
+            f"threaded in (text_connector={'set' if text_connector is not None else 'None'}, "
+            f"step_fn={'injected' if step_fn is not None else 'default'}). The flag would be "
+            "silently ignored and the run would train on PRE-connector features while the config "
+            "claims otherwise. Callers must build it with "
+            "train/text_connector.build_text_connector(...) and pass text_connector=... ; an "
+            "injected step_fn (h3/qwen_edit) owns its own text path and must not set this flag."
+        )
 
     # AUDIT #34 direction 1 — training.seed previously reached only the numpy generator above; the
     # flow-match noise (torch.randn_like in conditioning/single_frame.py) and the DataLoader's
@@ -355,6 +381,10 @@ def train_loop(
         ) -> Any:
             return training_step(
                 model_, batch_, schedule_, rng_, device=device, dtype=dtype, deps=deps,
+                # The text connector (upstream trainer.py:367-386) — None at the default, which is
+                # the historical pre-connector behaviour byte for byte.
+                text_connector=text_connector,
+                text_additive_mask_fn=text_additive_mask_fn,
                 **conditioning_kwargs,
             )
 

@@ -151,6 +151,8 @@ def training_step(
     # docstring); tests/test_ic_lora_multi_reference.py welds the literal to that constant.
     reference_sources: tuple[str, ...] = ("reference_latents",),
     inpaint_mask_probability: float = 1.0,
+    text_connector: Any = None,
+    text_additive_mask_fn: Any = None,
 ) -> torch.Tensor:
     """One LTX-2.3 flow-matching training step — the thin strategy-routed forward driver (05-04/06-05).
 
@@ -199,6 +201,18 @@ def training_step(
         inpaint_mask_probability: inpaint only — P(apply the sample's spatial mask) per sample
             ([canonical] upstream flexible.py MaskConditionConfig.probability; [precedent] the
             prior project trains at 1.0). Unselected samples train as plain full-frame t2v.
+        text_connector: OPTIONAL ``EmbeddingsProcessor.create_embeddings``-shaped callable. ``None``
+            (the default) is the historical signet behaviour — the PRE-connector cached features are
+            handed to the strategy unchanged, byte-identical to every run trained before this
+            argument existed. Non-``None`` applies the LTX text-embedding connector to
+            ``batch["text_conditions"]`` ONCE per batch BEFORE the strategy, mirroring upstream
+            ``ltx_trainer/trainer.py::_training_step`` :367-386 (which does exactly this, then calls
+            ``prepare_training_inputs``). Gated by ``training.apply_text_connector``. See
+            ``train/text_connector.py`` for why signet was missing it.
+        text_additive_mask_fn: optional ``(mask, dtype) -> additive_mask`` override threaded to
+            ``apply_text_connector``; the Modal path passes ltx_core's OWN
+            ``convert_to_additive_mask`` so the local mirror cannot diverge. Inert when
+            ``text_connector`` is ``None``.
 
     Returns:
         A 0-dim float32 scalar loss (Pitfall 1 — never a ``[B,]`` leak to ``loop.py``'s backward()).
@@ -279,6 +293,26 @@ def training_step(
             dtype=dtype,
             fps=fps,
         )
+    # ── the text-embedding connector (upstream trainer.py:367-386) — BEFORE the strategy ─────────
+    # Upstream applies the connector to the cached PRE-connector Gemma features and writes the
+    # result back into ``conditions`` before ``prepare_training_inputs`` runs. signet never did, so
+    # every LTX LoRA it has trained (2.3 and 2.5) saw features the transformer was never meant to
+    # see. This is that one call, gated on ``training.apply_text_connector`` (default False, so the
+    # None branch below is the historical behaviour, byte for byte). It sits here, in the ONE funnel
+    # every LTX strategy passes through, so single_frame / multi_frame / ic_lora / inpaint / a2v are
+    # all covered by one line rather than five copies inside the strategies.
+    if text_connector is not None:
+        from signet_trainer.train.text_connector import apply_text_connector  # noqa: PLC0415
+
+        batch = {
+            **batch,
+            "text_conditions": apply_text_connector(
+                batch["text_conditions"],
+                text_connector,
+                to_additive_mask=text_additive_mask_fn,
+            ),
+        }
+
     inputs = strategy.prepare_training_inputs(batch, rng=rng)
     with torch.amp.autocast("cuda", dtype=dtype, enabled=torch.cuda.is_available()):
         # Thread the batch's audio Modality through (Phase 9 a2v item 5): for every non-a2v strategy

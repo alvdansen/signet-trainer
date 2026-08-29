@@ -1368,6 +1368,69 @@ def _assert_ltx25_dryrun_contract(cfg: SignetConfig) -> None:
     )
 
 
+def assert_text_connector_dryrun(cfg: SignetConfig) -> None:
+    """CPU proof that ``training.apply_text_connector`` plumbs through and flips the padding side.
+
+    A no-op when the flag is off (every config that exists today). When it is on, this drives the
+    REAL ``train/text_connector.apply_text_connector`` over a synthetic LEFT-padded pair shaped like
+    the cache (``[1, n_text, ctx_dim]`` + ``[1, n_text]``, ``mask[0]==0``, ``mask[-1]==1``) using the
+    weightless ``CpuStubEmbeddingsProcessor``, and asserts the three properties the metered path
+    depends on:
+
+      1. the context shape is preserved (the connector is dim->dim residual — a shape check can
+         never distinguish pre- from post-connector, which is exactly why the padding side is the
+         decisive tell);
+      2. the valid-token COUNT is preserved (nothing is dropped);
+      3. the mask comes back RIGHT-padded (``mask[0]==1``, ``mask[-1]==0``) where it went in
+         left-padded — the observable difference between a pre- and a post-connector batch
+         (``_compute_right_pad_order``, embeddings_processor.py:23-38).
+
+    What it does NOT prove: anything about the real connector's WEIGHTS. The stub's connector is the
+    identity. Only a GPU run exercises the checkpoint's own projections.
+    """
+    if not cfg.training.apply_text_connector:
+        return
+    from signet_trainer.train.text_connector import (  # noqa: PLC0415
+        CpuStubEmbeddingsProcessor,
+        apply_text_connector,
+    )
+
+    n_text = cfg.dry_run.n_text_tokens
+    ctx_dim = cfg.dry_run.ctx_dim
+    n_valid = max(1, n_text // 2)
+    mask = torch.zeros(1, n_text, dtype=torch.int64)
+    mask[:, n_text - n_valid:] = 1  # LEFT padded, exactly like the cached conditions/*.pt
+    context = torch.arange(n_text, dtype=torch.float32).reshape(1, n_text, 1).expand(
+        1, n_text, ctx_dim
+    ).contiguous()
+
+    stub = CpuStubEmbeddingsProcessor(scale=2.0)
+    out = apply_text_connector(
+        {"video_prompt_embeds": context, "prompt_attention_mask": mask},
+        stub.create_embeddings,
+    )
+    new_ctx = out["video_prompt_embeds"]
+    new_mask = out["prompt_attention_mask"]
+    assert stub.calls == 1, (
+        f"the connector was called {stub.calls} times for one batch — it must run exactly once, "
+        "before the strategy (upstream trainer.py:367-386)."
+    )
+    assert tuple(new_ctx.shape) == (1, n_text, ctx_dim), (
+        f"post-connector context shape {tuple(new_ctx.shape)} != (1, {n_text}, {ctx_dim}) — the "
+        "connector is dim->dim residual and must preserve shape."
+    )
+    assert int(new_mask.sum()) == n_valid, (
+        f"post-connector mask keeps {int(new_mask.sum())} valid tokens, input had {n_valid} — the "
+        "right-pad reorder is a PERMUTATION, it must never drop a token."
+    )
+    assert int(new_mask[0, 0]) == 1 and int(new_mask[0, -1]) == 0, (
+        f"post-connector mask is not right-padded (mask[0]={int(new_mask[0, 0])}, "
+        f"mask[-1]={int(new_mask[0, -1])}). create_embeddings re-orders LEFT-padded cached features "
+        "to RIGHT padding (embeddings_processor.py:23-38) — that flip IS the observable difference "
+        "between a pre- and a post-connector batch."
+    )
+
+
 def build_dryrun_inputs(cfg: SignetConfig) -> ModelInputs:
     """Build a synthetic CPU ``ModelInputs`` from the validated config dims (D-12).
 
@@ -1413,6 +1476,9 @@ def build_dryrun_inputs(cfg: SignetConfig) -> ModelInputs:
     # already past that stage) plus one dryrun-only exercise of the (8,32,32) VAE-compression
     # assumption every LTX bucket is validated against.
     _assert_ltx25_dryrun_contract(cfg)
+    # The text-connector flag, exercised off-GPU (a no-op at its default False). Placed in the LTX
+    # branch because the schema refuses the flag under every other family.
+    assert_text_connector_dryrun(cfg)
 
     width, height, frames = cfg.training_dims
     seq_len = compute_seq_len(width, height, frames)
