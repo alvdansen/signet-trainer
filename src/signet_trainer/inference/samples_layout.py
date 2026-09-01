@@ -88,6 +88,14 @@ SAMPLES_SUBDIR_BY_FAMILY = {
     "ltx": "samples",
     "h3": "samples_h3",
     "qwen_edit": "samples_qwen_edit",
+    # Transcribed from modal/fns.py::qwen_image_sample, which writes
+    # CHECKPOINTS_DIR / samples_root(...) / f"{tag}__{i}_{slug}.jpg" - NOT guessed.
+    # Registered because this table REFUSED the family rather than defaulting to the LTX
+    # "samples" dir, and the refusal fired in-container on the first dispatch. That refusal is
+    # the money-safe direction working as designed: the fallback would have had the watcher
+    # verify the wrong directory, booking the full per-render estimate on every poll while never
+    # marking the render done.
+    "qwen_image": "samples_qwen_image",
 }
 
 #: issue #45 PR-4 — every LTX ``conditioning.mode`` that writes somewhere OTHER than the family

@@ -70,6 +70,55 @@ def test_unknown_family_raises_never_defaults_to_ltx():
 # ---- LTX is MODE-aware too, not just family-aware (issue #45 PR-4) ----------------------------
 
 
+def test_every_family_with_a_render_arm_has_somewhere_to_write():
+    """A DISPATCHABLE render must have a registered layout. Two tables; nothing compared them.
+
+    THE FAILURE THIS PREVENTS, which happened on 2026-09-01 and was paid for in a container life.
+    The qwen_image family landed train-capable, then gained a render arm (``qwen_image_sample``) -
+    and nothing registered its render root. ``samples_subdir`` REFUSED the family, which is the
+    correct, money-safe direction and is exactly what the test above pins. But the refusal fired
+    IN-CONTAINER, at ``modal/fns.py``'s ``out_root`` line, after an A100 had already started and
+    before a single weight loaded. The guard was right and still arrived too late to be free.
+
+    The arm table (``modal/retry_policy.resolve_arm``) and the layout registry
+    (``SAMPLES_SUBDIR_BY_FAMILY``) are two tables that must agree, and no test compared them. This
+    is that comparison, and it runs on CPU in milliseconds.
+
+    ``wan`` is exempt BY THE RULE rather than by name: ``resolve_arm("sample", "wan")`` returns
+    ``wan_train``, i.e. wan has no render arm yet, so it needs no render root. The day a
+    ``wan_sample`` lands, this test starts requiring one - which is the whole point of deriving
+    the exemption instead of hardcoding it.
+    """
+    import typing
+
+    from signet_trainer.config.schema import ModelConfig
+    from signet_trainer.modal.retry_policy import resolve_arm
+
+    families = typing.get_args(ModelConfig.model_fields["family"].annotation)
+    assert families, "could not read the family Literal - the test would pass vacuously"
+
+    missing = []
+    checked = []
+    for family in families:
+        arm = resolve_arm("sample", family)
+        # A RENDER arm, not a fallthrough: ltx's arm is literally "sample"; every other family
+        # names itself. wan's "wan_train" is neither, and that is how it earns its exemption.
+        if not (arm == "sample" or arm.endswith("_sample")):
+            continue
+        checked.append(f"{family} -> {arm}")
+        try:
+            samples_subdir(family)
+        except ValueError:
+            missing.append(f"{family} (arm {arm}) has no entry in SAMPLES_SUBDIR_BY_FAMILY")
+
+    assert checked, "no family resolved to a render arm - the loop would pass vacuously"
+    assert not missing, (
+        "a family can be dispatched to render but has nowhere registered to write: "
+        f"{missing}. Register it in samples_layout.SAMPLES_SUBDIR_BY_FAMILY, transcribed from the "
+        "arm's own out_root line in modal/fns.py - not guessed. Checked: " + ", ".join(checked)
+    )
+
+
 def test_ltx_default_mode_is_unchanged_without_a_mode_argument():
     # Every call site that predates PR-4 (and every non-LTX family, which has no mode axis) omits
     # `mode` entirely — it must keep resolving to the historical "samples" answer.

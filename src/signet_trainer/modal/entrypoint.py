@@ -1671,7 +1671,16 @@ def main(config: str, approve: bool = False, mode: str = "train") -> None:
         # with diffusers'). That advice cost the operator's workstation: Qwen-Image is
         # ~53 GB of resident weights under cpu-offload, which exhausts a 64 GB machine that
         # is also in use. A render arm that exists only locally is a hazard, not a deferral.
+        from signet_trainer.inference.samples_layout import samples_root
         from signet_trainer.modal.fns import qwen_image_sample
+
+        # RESOLVE THE RENDER ROOT LOCALLY, BEFORE SPAWNING. samples_subdir REFUSES an
+        # unregistered family rather than defaulting to the LTX 'samples' dir, and that refusal
+        # is correct - but the container is the wrong place to learn it. Measured: the first
+        # qwen_image_sample dispatch burned a container life to raise exactly this ValueError at
+        # fns.py:9013, before a single weight loaded. The check is free and CPU-local; the
+        # dispatch it guards is not.
+        render_root = samples_root(cfg.output_dir, cfg.model.family)
 
         qwen_image_sample_timeout_s = int(cfg.modal.est_hours * cfg.modal.timeout_margin * 3600)
         band = list(cfg.qwen_image.render_checkpoint_band)
@@ -1680,7 +1689,8 @@ def main(config: str, approve: bool = False, mode: str = "train") -> None:
             "guardrail. Dispatching qwen_image_sample.spawn() (gated, family: qwen_image); "
             f"{len(cfg.validation.prompts)} prompt(s) x {len(band) + 1} column(s) "
             f"(base + {len(band)} band member(s)) at seed {cfg.validation.seed}. Existing "
-            "files are SKIPPED, so a re-dispatch resumes rather than re-billing."
+            f"files are SKIPPED, so a re-dispatch resumes rather than re-billing. Renders land "
+            f"under {render_root}/."
         )
         fc = qwen_image_sample.with_options(timeout=qwen_image_sample_timeout_s).spawn(config_text)
         _watch_dispatch(
