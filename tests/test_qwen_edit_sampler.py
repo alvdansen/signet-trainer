@@ -690,13 +690,30 @@ def test_the_delegations_signature_cannot_drift_from_the_implementations() -> No
     assert inspect.signature(entry_point) == inspect.signature(qwen_edit_generate)
 
 
-def test_there_is_exactly_one_generate_call_in_the_tree() -> None:
-    """No second transcription of the pipeline invocation — the D-9-DEDUP rule, as an AST check.
+def test_the_generate_call_sites_are_one_per_family() -> None:
+    """No second transcription of a pipeline invocation - the D-9-DEDUP rule, as an AST check.
 
-    The duplicate this guards against is not hypothetical: during this slice the implementation
-    briefly existed in both modules at once.
+    The duplicate this guards against is not hypothetical. It has now happened twice:
+
+      1. during the qwen_edit slice, the implementation briefly existed in both modules at once;
+      2. when the qwen_image (T2I) render arm landed, its invocation was written INLINE in
+         ``modal/fns.py`` - and that transcription had already drifted, in the two ways that
+         produce a plausible image rather than an exception: a ``torch.Generator("cpu")`` against a
+         CUDA execution device (a different draw path), and no adapter interlock, so a base render
+         could fill the checkpoint columns of a grid read for base-vs-adapter divergence.
+
+    So the rule is stated the way it is actually meant: EVERY Qwen generate call lives in its
+    family's ``models/`` module, and each family has exactly one. This is strictly stronger than
+    the "exactly one call in the tree" form it replaces for every case that form could express -
+    a second call in dispatch code, or a second within one family, still fails here. It stops
+    being a rule that a new family has to break in order to exist.
     """
     import ast
+
+    OWNERS = {
+        "qwen_edit_pipeline.py": "qwen_edit",
+        "qwen_image_pipeline.py": "qwen_image",
+    }
 
     hits: list[str] = []
     for path in sorted((REPO / "src" / "signet_trainer").rglob("*.py")):
@@ -705,11 +722,25 @@ def test_there_is_exactly_one_generate_call_in_the_tree() -> None:
             if isinstance(node, ast.Call) and {
                 kw.arg for kw in node.keywords if kw.arg
             } >= {"true_cfg_scale", "num_inference_steps", "negative_prompt"}:
-                hits.append(f"{path.relative_to(REPO)}:{node.lineno}")
-    assert len(hits) == 1, f"expected ONE Qwen generate call site, found {hits}"
-    assert hits[0].startswith("src\\signet_trainer\\models\\qwen_edit_pipeline.py") or hits[
-        0
-    ].startswith("src/signet_trainer/models/qwen_edit_pipeline.py"), hits
+                hits.append(f"{path.relative_to(REPO).as_posix()}:{node.lineno}")
+
+    stray = [hit for hit in hits if not hit.startswith("src/signet_trainer/models/")]
+    assert not stray, (
+        "a Qwen generate call lives outside models/ - the invocation belongs beside its pipeline, "
+        f"not transcribed into the code that dispatches it: {stray}"
+    )
+
+    owners = [hit.rsplit("/", 1)[-1].split(":", 1)[0] for hit in hits]
+    unknown = sorted(set(owners) - set(OWNERS))
+    assert not unknown, (
+        f"generate call in an unregistered models/ module {unknown}. A new family's render is "
+        "welcome; add it to OWNERS here so the one-per-family count keeps meaning something."
+    )
+    for name, family in OWNERS.items():
+        assert owners.count(name) == 1, (
+            f"family {family!r} has {owners.count(name)} generate call sites in {name}, expected "
+            f"exactly 1. All hits: {hits}"
+        )
 
 
 def test_the_scheduler_construction_lives_outside_the_scanned_directory() -> None:

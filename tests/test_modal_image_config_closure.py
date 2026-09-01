@@ -303,7 +303,14 @@ def test_the_real_config_loading_stages_are_all_still_detected() -> None:
         # whose wan_train stays deliberately absent below for exactly that reason).
         "h3_gpu_image": ["h3_sample", "h3_train", "wan_native_train"],
         "ltx25_gpu_image": ["ltx25_train"],
-        "qwen_gpu_image": ["qwen_edit_sample", "qwen_edit_train", "qwen_image_train"],
+        # qwen_image_sample joined when the render arm landed: it re-parses its config
+        # in-container exactly like the other three stages on this image.
+        "qwen_gpu_image": [
+            "qwen_edit_sample",
+            "qwen_edit_train",
+            "qwen_image_sample",
+            "qwen_image_train",
+        ],
     }, detected
 
 

@@ -1470,6 +1470,17 @@ class QwenImageConfig(_Base):
         "computed and printed; nothing is refused until someone measures the real OOM boundary "
         "and sets the integer.",
     )
+    render_checkpoint_band: tuple[str, ...] = Field(
+        default=(),
+        description="Ordered band-member checkpoint DIRECTORY NAMES under <output_dir>/ for the "
+        "sample arm — the qwen_edit field of the same name, for T2I. Never a path, and never left "
+        "to CheckpointManager.find_latest(): the render dir is keyed on the render's identity and "
+        "the checkpoint name is part of that key, so against a live run every re-dispatch would "
+        "resolve a different adapter and resume nothing (H3's D-10-DEF-19). Empty is legal (a "
+        "train or preprocess config needs no render request) and refused per-mode by the "
+        "entrypoint. An empty band with mode: sample renders the BASE row only, which is a "
+        "legitimate request — it is the no-LoRA control every grid is read against.",
+    )
     caption_dropout_rate: float = Field(
         default=0.0,
         ge=0.0,

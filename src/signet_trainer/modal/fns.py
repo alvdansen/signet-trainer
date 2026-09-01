@@ -8939,3 +8939,163 @@ def wan_native_train(config_yaml: str) -> None:
         f"(commit-or-vanish). ⚠ ACCEPTANCE GATE: reproduce the oracle loss curve on the Kaboom "
         f"cache before building on this engine."
     )
+
+@app.function(
+    gpu="A100-80GB",
+    image=qwen_gpu_image,
+    volumes={**WEIGHTS_MOUNT, **DATASET_MOUNT, **CHECKPOINTS_MOUNT},
+    secrets=[
+        huggingface_secret,
+        # Offline: ai-toolkit hard-codes the HUB id for the pipeline root, and with these set that
+        # resolves to a loud failure rather than a silent fetch. The config must supply
+        # pipeline_root_id naming a LOCAL directory on the weights Volume.
+        modal.Secret.from_dict({"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"}),
+    ],
+    memory=(80 * 1024, 200 * 1024),
+    timeout=TWENTY_FOUR_HOURS,
+)
+def qwen_image_sample(config_yaml: str) -> str:
+    """Stage 4 (qwen_image) — the checkpoint-BAND render grid, on Modal.
+
+    The qwen_edit render arm's shape with every control concern deleted: T2I has no slots, no A/B
+    pairing and no held-out input images, so the unit of work is (prompt x band member) at one
+    fixed seed.
+
+    ONE MODEL RENDERS EVERY COLUMN. The base row is the SAME PEFT-wrapped transformer under
+    ``disable_adapter()``; each band member is that wrapper with the next checkpoint loaded into
+    it. Never a second transformer, never a second load — a band read is only meaningful if
+    "identical seed, identical everything except the adapter" is a fact rather than a claim.
+
+    Renders land under ``CHECKPOINTS_DIR/<samples_root>/`` as ``<checkpoint>__<slug>.jpg``, and an
+    existing file is SKIPPED, so a re-dispatch resumes instead of re-billing work already done.
+    """
+    _qwen_edit_require_backend(
+        "signet_trainer.models.qwen_edit_loader",
+        "signet_trainer.models.qwen_edit_pipeline",
+        "signet_trainer.models.qwen_image_pipeline",
+        "signet_trainer.inference.samples_layout",
+    )
+    _qwen_edit_cold_path_probe("qwen_image_sample")
+
+    import gc  # noqa: PLC0415
+    import re as _re  # noqa: PLC0415
+    from pathlib import Path  # noqa: PLC0415
+
+    import torch  # noqa: PLC0415
+
+    from signet_trainer.config.load import load_config_from_text  # noqa: PLC0415
+    from signet_trainer.inference.samples_layout import samples_root  # noqa: PLC0415
+    from signet_trainer.lora.peft import (  # noqa: PLC0415
+        build_lora_config,
+        inject_lora,
+        load_adapter_into,
+    )
+    from signet_trainer.models.qwen_edit_loader import quantize_qwen_edit  # noqa: PLC0415
+    from signet_trainer.models.qwen_image_pipeline import (  # noqa: PLC0415
+        qwen_image_generate,
+    )
+
+    config = load_config_from_text(config_yaml)
+    if config.model.family != "qwen_image":
+        raise RuntimeError(
+            f"[qwen_image_sample] model.family is {config.model.family!r}, not 'qwen_image'."
+        )
+    prompts = list(config.validation.prompts)
+    if not prompts:
+        raise RuntimeError(
+            "[qwen_image_sample] validation.prompts is empty — there is nothing to render. The "
+            "held-out prompts are the whole point of a band read; declare them."
+        )
+    band = list(config.qwen_image.render_checkpoint_band)
+    device = "cuda"
+    dtype = torch.bfloat16 if config.training.mixed_precision == "bf16" else torch.float32
+
+    out_root = CHECKPOINTS_DIR / samples_root(config.output_dir, config.model.family)
+    out_root.mkdir(parents=True, exist_ok=True)
+    print(
+        f"[qwen_image_sample] {len(prompts)} prompt(s) x {len(band) + 1} column(s) "
+        f"(base + {len(band)} band member(s)) -> {out_root}"
+    )
+
+    # ── the pipeline, built from LOCAL Volume components (offline) ───────────────────────────────
+    from diffusers import QwenImagePipeline  # noqa: PLC0415
+
+    root = str(WEIGHTS_DIR / config.model.pipeline_root_id)
+    pipe = QwenImagePipeline.from_pretrained(root, torch_dtype=dtype)
+    pipe.to(device)
+    pipe.set_progress_bar_config(disable=True)
+
+    # The SHARED arch gate on the very transformer that will render — 840 targets, same proof the
+    # train arm takes, before any render spend.
+    gate_line, _ = run_qwen_edit_arch_gate(
+        str(WEIGHTS_DIR / config.model.model_id),
+        device=device,
+        dtype=dtype,
+        config_source=root,
+        text_embed_dim=config.qwen_image.text_embed_dim,
+        release=True,
+        model=pipe.transformer,
+    )
+    print(f"[qwen_image_sample] {gate_line}")
+
+    quantize_qwen_edit(pipe.transformer, what="the base Qwen-Image transformer (render)")
+    lora_config = build_lora_config(
+        rank=config.lora.rank,
+        alpha=config.lora.alpha,
+        dropout=config.lora.dropout,
+        targets=config.resolved_lora_targets(),
+    )
+    pipe.transformer = inject_lora(pipe.transformer, lora_config, gradient_checkpointing=False)
+    gc.collect()
+
+    def slug(text: str) -> str:
+        return _re.sub(r"[^a-z0-9]+", "-", text.lower())[:48].strip("-")
+
+    def render(tag: str, *, adapter: bool) -> int:
+        """One column of the band. The call itself lives in models/qwen_image_pipeline.py."""
+        made = 0
+        for i, prompt in enumerate(prompts):
+            dst = out_root / f"{tag}__{i}_{slug(prompt)}.jpg"
+            if dst.is_file():
+                print(f"[qwen_image_sample]   skip {dst.name}", flush=True)
+                continue
+            qwen_image_generate(
+                pipeline=pipe,
+                prompt=prompt,
+                out_path=dst,
+                seed=config.validation.seed,
+                width=config.training_dims[0],
+                height=config.training_dims[1],
+                true_cfg=config.validation.guidance_scale,
+                steps=config.validation.num_inference_steps,
+                adapter=adapter,
+            )
+            made += 1
+            print(f"[qwen_image_sample]   {dst.name}", flush=True)
+        return made
+
+    total = 0
+    # BASE row: the same wrapper with the adapter disabled — not a second model. The toggle is
+    # qwen_edit_render_context's, so adapter=True on an unwrapped transformer is a REFUSAL
+    # rather than a base render silently filling the checkpoint columns.
+    total += render("base", adapter=False)
+    checkpoints_vol.commit()
+
+    for name in band:
+        ckpt = CHECKPOINTS_DIR / config.output_dir / name
+        if not ckpt.is_dir():
+            raise RuntimeError(
+                f"[qwen_image_sample] band member {name!r} is not a directory under "
+                f"{CHECKPOINTS_DIR / config.output_dir}. The band names checkpoint DIRECTORIES; a "
+                f"missing one is a config error, not something to skip past."
+            )
+        load_adapter_into(pipe.transformer, ckpt)
+        total += render(name, adapter=True)
+        checkpoints_vol.commit()
+
+    summary = (
+        f"[qwen_image_sample] done — {total} new render(s) under {out_root} "
+        f"(existing files skipped; re-dispatch resumes)."
+    )
+    print(summary)
+    return summary

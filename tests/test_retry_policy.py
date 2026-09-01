@@ -113,7 +113,10 @@ def test_resolve_arm_mirrors_the_dispatch_ladder() -> None:
     assert resolve_arm("preprocess", "qwen_image") == "qwen_image_preprocess"
     # sample is FENCED at the entrypoint for qwen_image (deferred arm) — but the cost print runs
     # BEFORE the fence and still needs a priceable name, the same shape as wan's single-arm answer.
-    assert resolve_arm("sample", "qwen_image") == "qwen_image_train"
+    # The sample arm LANDED (it was fenced as deferred; the fence sent renders to the
+    # operator's workstation, where ~53 GB of resident Qwen-Image weights exhausted a 64 GB
+    # machine). It resolves to itself now, like every other family with a real render arm.
+    assert resolve_arm("sample", "qwen_image") == "qwen_image_sample"
     assert resolve_arm("fuse", "ltx") == "fuse"
     assert resolve_arm("restore", "ltx") == "restore"
     assert resolve_arm("backup", "ltx") == "backup_sync"

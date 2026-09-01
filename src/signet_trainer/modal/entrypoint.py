@@ -1666,17 +1666,31 @@ def main(config: str, approve: bool = False, mode: str = "train") -> None:
     # Family #5 fence: the sample/render arm is DEFERRED by scope ruling (the band is read through
     # the proven local diffusers path meanwhile). Same position and shape as the wan fence: after
     # _require_approval, before any dispatch, $0.
-    if cfg.model.family == "qwen_image" and mode == "sample":
-        raise SystemExit(
-            "[signet-entrypoint] mode 'sample' is not yet served for family qwen_image — the "
-            "render arm is DEFERRED (see configs/qwen_image.example.yaml). Checkpoints are plain "
-            "PEFT adapters; read the band locally with diffusers "
-            "(QwenImagePipeline.load_lora_weights after the diffusion_model.->transformer. prefix "
-            "swap) until the arm lands. Aborting AFTER the approval pause and BEFORE any "
-            "dispatch: nothing was spent."
-        )
+    if mode == "sample" and cfg.model.family == "qwen_image":
+        # The render arm, LANDED (was fenced as deferred, advising 'read the band locally
+        # with diffusers'). That advice cost the operator's workstation: Qwen-Image is
+        # ~53 GB of resident weights under cpu-offload, which exhausts a 64 GB machine that
+        # is also in use. A render arm that exists only locally is a hazard, not a deferral.
+        from signet_trainer.modal.fns import qwen_image_sample
 
-    if mode == "sample" and cfg.model.family == "h3":
+        qwen_image_sample_timeout_s = int(cfg.modal.est_hours * cfg.modal.timeout_margin * 3600)
+        band = list(cfg.qwen_image.render_checkpoint_band)
+        print(
+            "[signet-entrypoint] APPROVED - config valid, dry-run passed, cost within "
+            "guardrail. Dispatching qwen_image_sample.spawn() (gated, family: qwen_image); "
+            f"{len(cfg.validation.prompts)} prompt(s) x {len(band) + 1} column(s) "
+            f"(base + {len(band)} band member(s)) at seed {cfg.validation.seed}. Existing "
+            "files are SKIPPED, so a re-dispatch resumes rather than re-billing."
+        )
+        fc = qwen_image_sample.with_options(timeout=qwen_image_sample_timeout_s).spawn(config_text)
+        _watch_dispatch(
+            fc,
+            cfg.modal.dispatch_watch_seconds,
+            "qwen_image_sample",
+            ledger_path=ledger_path,
+            est_usd=decision.est_usd,
+        )
+    elif mode == "sample" and cfg.model.family == "h3":
         # Phase-10 (H3-07) H3 arm of the SAME mode: base-vs-adapter Ref2VA renders at one seed plus
         # the automated ``max|delta velocity|`` floor (D-10-SCOPEGUARD). Routed by family, NOT by a
         # new mode value. ``h3_sample`` takes the recipe BY VALUE (``config_yaml: str``) and
