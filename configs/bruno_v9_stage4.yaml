@@ -1,0 +1,142 @@
+# Bruno v9 — Qwen-Image T2I prime on Modal. Rank 16, LARGE single resolution bucket.
+#
+# WHY THIS RUN EXISTS
+# -------------------
+# The local ai-toolkit chain (v7 and v8, four rounds each) produced plastic skin in BOTH runs.
+# v7's output is as waxy as v8's at matched prompt/seed/step, so the dataset was never the
+# variable. What v7 and v8 shared was the setup, and two things in it are suspect:
+#
+#   RESOLUTION.  ai-toolkit trained at buckets [512, 768, 1024] against 1856x2304 sources, and
+#                that list EXPANDS the dataset into three copies. Best case the model ever saw
+#                was 44% of source linear detail; two thirds of instances were at 33% or 22%.
+#                Pore structure lives exactly where that resize destroys it.
+#
+#   CAPACITY.    rank 42 on 38 images, 12,000 chained steps. Enough capacity, and enough
+#                exposure, to keep overwriting the base model's texture long past the point
+#                identity converged (Bruno arrives by step ~750 in round 1).
+#
+# This run changes BOTH, and changes nothing else about the subject:
+#
+#   * ONE bucket at a 1536x1536 AREA budget. signet's qwen_image encoder is area-based with
+#     aspect preserved and a /32 snap, and it encodes each image ONCE - so there is no
+#     multi-bucket dilution here by construction. 1856x2304 lands at 1376x1728:
+#     74% of source linear, 55% of source pixels, on EVERY pass.
+#   * rank/alpha 16/16 (house doctrine for likeness; 42 came from an unrelated icon-style A/B).
+#   * single round, 3000 steps - NOT the 4-round chain. This is a hypothesis test, and the
+#     chain would add nine hours before the first look at the answer.
+#
+# Dataset is v8 (the correct company logo - the stylized lowercase b is the DESIGNED mark, not
+# a defect). Captions are unchanged and describe pose/framing only: the costume binding to the
+# trigger is intentional and is preserved.
+output_dir: bruno_v9_stage4
+
+training_dims: [1536, 1536, 1]
+
+data:
+  preprocessed_data_root: /dataset/.precomputed_bruno_v9
+  metadata_path: /dataset/bruno_v9/metadata.jsonl
+  num_dataloader_workers: 2
+  batch_size: 1
+  resolution_buckets:
+    - 1536x1536x1
+
+lora:
+  # 16/16 - the change under test. rank == alpha keeps PEFT scale at 1.0, the only regime this
+  # program has measured. Lower rank has less capacity to overwrite the base model's texture
+  # statistics, which is precisely the thing being lost.
+  rank: 16
+  alpha: 16
+  dropout: 0.0
+  # target_modules omitted: the family default is the anchored 14-leaf path regex
+  # (840 modules across 60 blocks), measured on these exact weights.
+
+training:
+  # STAGE 4 of 4 (warm-started from stage 3). 1000 steps, not 3000 - Timothy's process is one run at a time with a
+  # convergence read between stages, so the budget goes to the READ, not to steps nobody has
+  # looked at yet. It also fits the $50 guardrail honestly: the train arm carries 10 retries, so
+  # the gate prices ELEVEN container lives (1.7h x 11 x 1.5 x $1.64 = $46), where 3000 steps
+  # would price $135 and need the guardrail raised. Expected spend is one life, ~$3.
+  # Bruno arrived by step ~750 in the local chain at rank 42; the 250-step band gives four
+  # checkpoints to read convergence from rather than a single endpoint.
+  max_steps: 1000
+  learning_rate: 5.0e-5      # unchanged from the proven house recipe
+  weight_decay: 0.01
+  optimizer: adamw8bit
+  betas: [0.9, 0.999]
+  eps: 1.0e-8
+  max_grad_norm: 1.0
+  gradient_accumulation_steps: 1
+  scheduler: constant
+  warmup_steps: 0
+  checkpoint_every: 250      # keep the whole band - it is how the last question got answered
+  mixed_precision: bf16
+  gradient_checkpointing: true
+  seed: 42
+  # STAGE 4 warm start (Mechanism B: weights only, fresh optimizer, LR restarts).
+  # Resolves as CHECKPOINTS_DIR / init_adapter_path (fns.py), NOT under output_dir.
+  # Verified present on signe-trainer-checkpoints before dispatch.
+  init_adapter_path: bruno_v9_stage3/checkpoint-step-01000-loss-0.0390
+
+model:
+  family: qwen_image
+  pipeline_root_id: qwen-image
+  model_id: qwen-image/transformer
+  text_encoder_id: qwen-image/text_encoder
+  vae_id: qwen-image/vae
+
+qwen_image:
+  prompt_tokens_estimate: 256
+  caption_dropout_rate: 0.0
+  max_packed_rows: 0         # ceiling DISABLED - unmeasured at this sequence length, and the
+                             # banner must say so rather than refuse against a guessed number
+
+modal:
+  hourly_rate_usd: 1.64      # [ASSUMED] A100-80GB $/hr - modal/cost.py's own annotation
+  # ⚠ DECLARED, NOT MEASURED at this sequence length. The validated qwen_image smoke ran at
+  # 1024 (4352 packed rows); this run is 9288 image rows, ~2.3x, and neither VRAM nor s/it has
+  # been measured there. est_hours is deliberately generous so the gate prices the real ceiling.
+  est_hours: 1.7
+  cost_guardrail_usd: 50.0
+  # SESSION CAP, sized on Timothy's instruction 2026-09-01: "just run the training cycles to
+  # completion and we will generate after." That authorises stages 3 and 4 back to back, which
+  # cannot execute under the previous $125 cap - so the cap moves to exactly what the authorised
+  # work ceilings at, and no further.
+  #
+  # EVERY NUMBER HERE IS A CEILING, NOT SPEND. The train arm carries 10 retries, so the gate
+  # prices ELEVEN container lives even though a run uses ONE unless Modal preempts it:
+  #     per stage ceiling  = $1.64/hr x 2.55h (1.7 x 1.5 margin) x 11 lives = $46.00
+  #     per stage EXPECTED = $1.64/hr x 1.7h                     x  1 life  =  $2.79
+  #
+  #     booked before stage 3            $123.98
+  #     + stage 3 ceiling                 $46.00   ->  $169.98
+  #     + stage 4 ceiling                 $46.00   ->  $215.98
+  #     + the two band renders, after     $ 2.96   ->  $218.94   (1 life each, $1.48)
+  #
+  # Cap set at 220.0: it covers the chain Timothy authorised plus the renders he named in the
+  # same breath ("we will generate after"), and still bites on anything larger. Expected REAL
+  # spend for the two stages is about $5.60, not $92 - the gap is the retry ceiling, which is
+  # accounting, not money.
+  #
+  # NOTE for the record: $1.48 of the $123.98 bought nothing. It is the ceiling booked for the
+  # first qwen_image_sample dispatch, which died in seconds on an unregistered samples layout
+  # (fixed in 4c50bb0). Booked ceilings are never un-booked, so it stays on the ledger.
+  #
+  # ⚠ RESIZED 2026-09-02 after MY error, recorded rather than quietly absorbed. The first stage-3
+  # dispatch omitted --detach, so the ephemeral app stopped when the client disengaged at 300s and
+  # the entrypoint printed 'Treat this run as LOST'. It left no checkpoint (bruno_v9_stage3 did
+  # not exist afterwards), so no work was lost - but its 6.00 CEILING is booked and ceilings are
+  # never un-booked. Real cost of that run was ~5 minutes of A100, about $0.14.
+  #
+  #     booked now (incl. the lost dispatch)   $169.99
+  #     + stage 3 RELAUNCH ceiling              $46.00   ->  $215.99
+  #     + stage 4 ceiling                       $46.00   ->  $261.99
+  #     + the two band renders, after           $ 2.96   ->  $264.95
+  #
+  # Cap 270.0 covers the remainder of the work Timothy authorised and still bites above it.
+  # Expected REAL spend for the two stages remains about $5.60.
+  session_cap_usd: 270.0
+
+seed: 42
+
+validation:
+  frame_count: 1
