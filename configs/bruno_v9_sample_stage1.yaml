@@ -100,10 +100,11 @@ modal:
   # 10 cells at 1536 / 25 steps, plus a cold weights load. est_hours is generous on purpose.
   est_hours: 0.6
   cost_guardrail_usd: 5.0
-  # Cumulative booked CEILING before this dispatch is $122.51 (six entries in
-  # .planning/harness/SESSION-STATE.json; ceilings, not spend — the train arms book 11 lives
-  # each against one life actually used). This adds $1.48 -> $123.99, which still sits under the
-  # cap Timothy authorised. NOT raised for this dispatch.
-  session_cap_usd: 125.0
+  # Ledger reads $261.99 booked after the four training stages (ceilings, not spend). The four
+  # band renders add $1.48 each -> $267.91, inside the $270 chain cap; nothing is raised here.
+  session_cap_usd: 270.0   # chain cap, see bruno_v9_stage3.yaml for the arithmetic
+  # Renders are dispatched DETACHED; the local watch is informational only, so it is short -
+  # four sequential dispatches at the 300 s default would spend 20 min just waiting to return.
+  dispatch_watch_seconds: 30
 
 seed: 42

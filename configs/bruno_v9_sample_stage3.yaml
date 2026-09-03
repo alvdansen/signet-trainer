@@ -1,0 +1,110 @@
+# Bruno v9 STAGE 3 — band render, on Modal.
+#
+# WHY THIS CONFIG EXISTS
+# ----------------------
+# The band for stage 1 was first rendered on the workstation with a standalone diffusers script.
+# That was a mistake with a cost: Qwen-Image under `enable_model_cpu_offload()` holds ~53.7 GB
+# resident, and the A6000 box has 63.8 GB of system RAM while also running a DAW, a browser and a
+# game. It exhausted the machine mid-render. A render arm that exists only locally is a hazard,
+# not a deferral — so the arm landed on Modal (modal/fns.py::qwen_image_sample) and this is its
+# config.
+#
+# WHAT IT RENDERS
+#   base + 4 checkpoints  x  2 held-out prompts  = 10 cells, one seed, one geometry.
+# The base row is the SAME PEFT-wrapped transformer with the adapter switched off — never a second
+# model — because §8's convergence read ("is the sample essentially the base render?") is only
+# valid if the two rows differ in the adapter and in nothing else.
+#
+# Existing files are SKIPPED, so a re-dispatch resumes rather than re-billing finished cells.
+
+output_dir: bruno_v9_stage3              # stage 1 ran at the schema default; its checkpoints are at
+                                 # /checkpoints/outputs/checkpoint-step-*, verified by volume ls
+
+training_dims: [1536, 1536, 1]   # the training geometry. Renders at the scale the adapter saw;
+                                 # every cell shares it, so the base-vs-adapter read is clean.
+
+data:
+  # Unused by the sample arm (no batches are drawn) but the schema is one object for all modes.
+  preprocessed_data_root: /dataset/.precomputed_bruno_v9
+  metadata_path: /dataset/bruno_v9/metadata.jsonl
+  num_dataloader_workers: 2
+  batch_size: 1
+  resolution_buckets:
+    - 1536x1536x1
+
+lora:
+  # MUST match the checkpoints being loaded. Stage 1 trained 16/16; a mismatched rank would fail
+  # the adapter load rather than render quietly wrong, but stating it here keeps that guarantee
+  # in the config rather than in a memory of what stage 1 did.
+  rank: 16
+  alpha: 16
+  dropout: 0.0
+
+training:
+  # Not a training run. These fields are schema-required; the sample arm reads none of them except
+  # mixed_precision (which selects the render dtype) and seed.
+  max_steps: 1000
+  learning_rate: 5.0e-5
+  weight_decay: 0.01
+  optimizer: adamw8bit
+  betas: [0.9, 0.999]
+  eps: 1.0e-8
+  max_grad_norm: 1.0
+  gradient_accumulation_steps: 1
+  scheduler: constant
+  warmup_steps: 0
+  checkpoint_every: 250
+  mixed_precision: bf16
+  gradient_checkpointing: true
+  seed: 42
+
+model:
+  family: qwen_image
+  pipeline_root_id: qwen-image
+  model_id: qwen-image/transformer
+  text_encoder_id: qwen-image/text_encoder
+  vae_id: qwen-image/vae
+
+qwen_image:
+  prompt_tokens_estimate: 256
+  caption_dropout_rate: 0.0
+  max_packed_rows: 0
+  # THE BAND. Directory names exactly as they sit under CHECKPOINTS_DIR/<output_dir>, confirmed by
+  # `modal volume ls signe-trainer-checkpoints outputs`. Every 250 steps, so convergence is read
+  # from four points plus base rather than from a single endpoint — the shape that answered the
+  # last question (v7-vs-v8) instead of leaving it to argument.
+  render_checkpoint_band:
+    - checkpoint-step-00250-loss-0.0046
+    - checkpoint-step-00500-loss-0.0577
+    - checkpoint-step-00750-loss-0.0107
+    - checkpoint-step-01000-loss-0.0390
+
+validation:
+  frame_count: 1
+  seed: 42                       # identical to every earlier grid
+  guidance_scale: 3.0            # true_cfg_scale — the value v7/v8/v9-local grids all used
+  num_inference_steps: 25        # ditto; a band is read for divergence, not for final quality
+  # Held-out prompts: not in the training captions, and deliberately two different failure
+  # surfaces — harsh directional light on skin (where the plastic reads worst) and a flat studio
+  # backdrop (where identity and the costume binding read cleanest).
+  prompts:
+    - "close-up of bruno the foreman laughing, harsh midday sun, construction site behind him"
+    - "bruno the foreman, three-quarter view, plain white studio backdrop"
+
+modal:
+  hourly_rate_usd: 1.64          # [ASSUMED] A100-80GB $/hr — modal/cost.py's own annotation
+  # SAMPLE ARM CARRIES ZERO RETRIES, so the gate prices ONE container life, not eleven: a render
+  # resumes by skipping files that already exist, which makes a re-dispatch cheaper and more
+  # honest than a server-side retry.
+  #   ceiling = $1.64/hr x 0.6h x 1.5 margin x 1 life = $1.48
+  # 10 cells at 1536 / 25 steps, plus a cold weights load. est_hours is generous on purpose.
+  est_hours: 0.6
+  cost_guardrail_usd: 5.0
+  # Ledger reads $261.99 booked after the four training stages (ceilings, not spend). The four
+  # band renders add $1.48 each -> $267.91, inside the $270 chain cap; nothing is raised here.
+  session_cap_usd: 270.0   # chain cap, see bruno_v9_stage3.yaml for the arithmetic
+  # Renders are dispatched DETACHED; the local watch is informational only, so it is short -
+  # four sequential dispatches at the 300 s default would spend 20 min just waiting to return.
+  dispatch_watch_seconds: 30
+
+seed: 42
