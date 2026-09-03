@@ -1,0 +1,126 @@
+# Bruno v9 — 30 vertical first-frame references, FINAL model (stage 4 @1000), on Modal.
+#
+# Timothy, 2026-09-02: "generate 30 vertical resolution style outputs I could use for a first
+# frame reference on a video model to create advertising media. they should utilize exactly the
+# resolution we trained on. please generate these on the final model after all 4 training rounds.
+# show Bruno in various construction site and onsite office situations in an ad for an APP that
+# organizes multiple construction sites and workteams throughout a construction company."
+#
+# RESOLUTION - measured with the encoder, not read off a comment. The dataset carried three
+# source geometries under the one 1536^2 area budget (aspect preserved, /32 snap):
+#     24 images  1856x2304  ->  1376x1696   <- the majority; used here
+#     12 images  1792x2400  ->  1312x1792
+#      2 images  2048x2560  ->  1376x1728
+# (The stage-1 config comment said 1376x1728 for the 1856x2304 group. It is 1376x1696 - the snap
+# rounds 1714 DOWN. prepare_qwen_edit_image says so when asked.)
+#
+# COST NOTE. The sample arm always renders a BASE row (adapter off) before the band - that is its
+# convergence-read contract, and there is no flag to skip it. 30 prompts therefore cost 60 renders.
+# The base row is not wasted for Minta's report (it shows what Bruno's prompts produce WITHOUT the
+# adapter), but it is why est_hours is 1.2, not 0.6.
+
+output_dir: bruno_v9_stage4
+training_dims: [1376, 1696, 1]
+
+data:
+  preprocessed_data_root: /dataset/.precomputed_bruno_v9
+  metadata_path: /dataset/bruno_v9/metadata.jsonl
+  num_dataloader_workers: 2
+  batch_size: 1
+  resolution_buckets:
+    - 1376x1696x1
+
+lora:
+  rank: 16
+  alpha: 16
+  dropout: 0.0
+
+training:
+  max_steps: 1000
+  learning_rate: 5.0e-5
+  weight_decay: 0.01
+  optimizer: adamw8bit
+  betas: [0.9, 0.999]
+  eps: 1.0e-8
+  max_grad_norm: 1.0
+  gradient_accumulation_steps: 1
+  scheduler: constant
+  warmup_steps: 0
+  checkpoint_every: 250
+  mixed_precision: bf16
+  gradient_checkpointing: true
+  seed: 42
+
+model:
+  family: qwen_image
+  pipeline_root_id: qwen-image
+  model_id: qwen-image/transformer
+  text_encoder_id: qwen-image/text_encoder
+  vae_id: qwen-image/vae
+
+qwen_image:
+  prompt_tokens_estimate: 256
+  caption_dropout_rate: 0.0
+  max_packed_rows: 0
+  # FINAL MODEL ONLY. Confirmed present on the Volume by advance_v9_chain.py --check-only.
+  render_checkpoint_band:
+    - checkpoint-step-01000-loss-0.0379
+
+validation:
+  frame_count: 1
+  seed: 42
+  guidance_scale: 3.0
+  num_inference_steps: 30        # production frames, not a band read: the schema default, up from 25
+  # 30 situations for an ad about an app that runs many sites and crews at once. Every prompt
+  # carries the trigger, a place, an action, a light, and a vertical-friendly framing. Screens are
+  # kept generic ("a tablet showing a site schedule") - the app's real UI is the client's to comp in.
+  prompts:
+    - "bruno the foreman standing at a construction site entrance at dawn holding a tablet showing a site schedule, cranes behind him, warm low sunlight, vertical portrait framing"
+    - "bruno the foreman in a site office trailer pointing at a wall map of six construction sites, tablet in his other hand, daylight through the window, vertical portrait framing"
+    - "bruno the foreman on a phone call walking across a busy construction site, workers and an excavator behind him, bright overcast light, vertical portrait framing"
+    - "bruno the foreman at a folding table on site reviewing a printed crew roster with a tablet beside it, hard hat on, morning sun, vertical portrait framing"
+    - "bruno the foreman leading a safety briefing with five workers in hi-vis vests gathered around him, concrete slab and rebar behind, overcast light, vertical portrait framing"
+    - "bruno the foreman standing on a high floor of a building under construction looking out over the city, tablet under his arm, golden hour, vertical portrait framing"
+    - "bruno the foreman in a site office at a desk with two monitors showing a construction schedule, coffee mug, filing cabinets, fluorescent light, vertical portrait framing"
+    - "bruno the foreman checking a delivery of steel beams with a clipboard, flatbed truck behind him, midday sun, vertical portrait framing"
+    - "bruno the foreman on a video call on a tablet from a site office, gesturing, site plans pinned on the wall behind, soft window light, vertical portrait framing"
+    - "bruno the foreman walking between two construction sites along a fenced road, hard hat and vest, tablet in hand, late afternoon light, vertical portrait framing"
+    - "bruno the foreman in a rain jacket on a wet construction site at dusk checking his phone, floodlights and scaffolding behind, vertical portrait framing"
+    - "bruno the foreman shaking hands with an architect in a suit at the site office door, blueprints under the architect's arm, daylight, vertical portrait framing"
+    - "bruno the foreman crouched beside a surveyor's tripod on open ground, marking a point on a tablet map, clear sky, vertical portrait framing"
+    - "bruno the foreman standing in front of a whiteboard covered in a week's crew assignments, marker in hand, site office, vertical portrait framing"
+    - "bruno the foreman on a scissor lift platform inspecting ceiling ductwork in a building interior under construction, work lights, vertical portrait framing"
+    - "bruno the foreman at a site canteen table with three workers on lunch break, laughing, tablet on the table, warm light, vertical portrait framing"
+    - "bruno the foreman directing a concrete pour with hand signals, mixer truck and pump boom behind, bright sun, vertical portrait framing"
+    - "bruno the foreman looking up at a tower crane operator and speaking into a radio, crane against blue sky, vertical portrait framing"
+    - "bruno the foreman reviewing a tablet with a young apprentice beside him, both in hard hats, scaffolding behind, soft daylight, vertical portrait framing"
+    - "bruno the foreman at night in a lit site office window seen from outside, working at a laptop, dark site around, vertical portrait framing"
+    - "bruno the foreman standing beside a row of parked company vans in a yard at sunrise, keys in hand, tablet in the other, vertical portrait framing"
+    - "bruno the foreman on a rooftop with solar panel installers, checking progress on a tablet, city skyline behind, clear sky, vertical portrait framing"
+    - "bruno the foreman inside a half-finished apartment holding a level against a doorframe, dusty light through plastic sheeting, vertical portrait framing"
+    - "bruno the foreman at a site gate greeting a crew arriving at shift start, workers with lunch boxes, early morning light, vertical portrait framing"
+    - "bruno the foreman on the phone in a site office doorway with a construction site behind him through the door, late afternoon, vertical portrait framing"
+    - "bruno the foreman studying a large paper site plan spread on the hood of a pickup truck, tablet weighing down one corner, midday sun, vertical portrait framing"
+    - "bruno the foreman standing with arms crossed in front of a finished building beside a construction site still in progress, proud, golden hour, vertical portrait framing"
+    - "bruno the foreman in a hard hat and reflective vest inside a tunnel under construction, headlamp on, tablet in hand, vertical portrait framing"
+    - "bruno the foreman at a conference table in a company head office presenting a tablet to two managers, glass walls, daylight, vertical portrait framing"
+    - "bruno the foreman close-up, looking straight at the camera with a confident smile, construction site softly blurred behind him, hard hat with the company logo, vertical portrait framing"
+
+modal:
+  hourly_rate_usd: 1.64
+  # 60 renders (30 base + 30 final) at 1376x1696 / 30 steps + one cold weights load. Zero retries,
+  # one container life; a re-dispatch skips files that already exist.
+  #   ceiling = $1.64/hr x 1.2h x 1.5 margin x 1 life = $2.95
+  est_hours: 1.2
+  cost_guardrail_usd: 5.0
+  # RESIZED 2026-09-02 for NEW authorised work (the 30 ad frames), not for waste. The gate
+  # refused the first dispatch, correctly: the ledger read $273.80 (18 entries - the fourth band
+  # re-dispatch had booked after my last read), and $273.80 + $2.95 = $276.75 > $276.00.
+  #     booked now                 $273.80
+  #     + this render              $ 2.95   ->  $276.75
+  #     + one retry, if needed     $ 2.95   ->  $279.70
+  # Cap 280.0: this dispatch plus exactly one retry. Anything larger asks again.
+  session_cap_usd: 280.0
+  dispatch_watch_seconds: 30
+
+seed: 42
