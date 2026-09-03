@@ -9033,7 +9033,12 @@ def qwen_image_sample(config_yaml: str) -> str:
         dtype=dtype,
         config_source=root,
         text_embed_dim=config.qwen_image.text_embed_dim,
-        release=True,
+        # model= is the pipeline's OWN transformer, so the gate proves the very weights that will
+        # render and loads nothing twice. release stays at its default (False): the gate refuses
+        # release=True on a caller-supplied model because it can drop only its own reference. The
+        # first cut passed release=True here and every render container died on that ValueError,
+        # in-container, AFTER the $1.48 ceiling was booked - four times. The static weld in
+        # tests/test_qwen_image_sample_gate.py now catches that combination on CPU.
         model=pipe.transformer,
     )
     print(f"[qwen_image_sample] {gate_line}")

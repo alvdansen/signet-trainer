@@ -102,7 +102,15 @@ modal:
   cost_guardrail_usd: 5.0
   # Ledger reads $261.99 booked after the four training stages (ceilings, not spend). The four
   # band renders add $1.48 each -> $267.91, inside the $270 chain cap; nothing is raised here.
-  session_cap_usd: 270.0   # chain cap, see bruno_v9_stage3.yaml for the arithmetic
+  # RESIZED 2026-09-02 for MY defect, recorded rather than absorbed: the first four render
+  # dispatches passed release=True with a caller-supplied model to the arch gate, and every
+  # container died on the gate's ValueError - after the weights loaded and after each $1.48
+  # ceiling was booked. Four bookings, zero cells. Re-dispatch is four more bookings:
+  #     booked after the dead renders   $266.42
+  #     + four re-dispatches            $ 5.92   ->  $272.34
+  # Cap 276.0 covers that and still bites above it. Real cost of the dead runs: a few minutes of
+  # A100 each, well under a dollar total. (Chain cap history: bruno_v9_stage3.yaml.)
+  session_cap_usd: 276.0
   # Renders are dispatched DETACHED; the local watch is informational only, so it is short -
   # four sequential dispatches at the 300 s default would spend 20 min just waiting to return.
   dispatch_watch_seconds: 30
