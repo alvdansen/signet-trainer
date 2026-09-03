@@ -818,7 +818,11 @@ class QwenEditStrategy(TrainingStrategy):
         payload = _lookup(batch, QWEN_EDIT_TEXT_BATCH_KEYS, "text condition")
         dropped = False
         if self.caption_dropout_rate > 0.0:
-            draw = torch.rand(1, generator=generator).item()
+            # Parity with qwen_image.py: the draw lives on the generator's device (a CUDA generator
+            # given to a CPU torch.rand raises). Unreachable today - the family refuses a non-zero
+            # rate at config load - fixed so the refusal can be lifted without re-finding the bug.
+            draw_device = generator.device if generator is not None else "cpu"
+            draw = torch.rand(1, generator=generator, device=draw_device).item()
             dropped = draw < self.caption_dropout_rate
             if dropped:
                 empty = batch.get("empty_text_conditions", self.empty_text_conditions)

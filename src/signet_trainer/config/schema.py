@@ -1555,7 +1555,14 @@ class TrainingConfig(_Base):
         "Refused under model.family == 'qwen_edit', whose step path never consumes a "
         "std-bearing schedule (see SignetConfig._cross_field_checks).",
     )
-    scheduler: str = Field(default="cosine_with_min_lr")
+    scheduler: Literal["constant", "cosine_with_min_lr"] = Field(
+        default="cosine_with_min_lr",
+        description="LR schedule built by train/loop.build_scheduler — 'constant' holds the peak LR "
+        "after warmup; 'cosine_with_min_lr' decays to min_lr_ratio. A Literal since 2026-09-03: the "
+        "field was a bare str and build_scheduler never read it, so every 'constant' config in the "
+        "tree (all four Bruno v9 stages included) silently ran the cosine arm to a 1% floor. The two "
+        "legal names are single-sourced with loop.SCHEDULERS.",
+    )
     min_lr_ratio: float = Field(default=0.01, ge=0.0, le=1.0, description="flimmer template (source 0.1).")
     warmup_steps: int = Field(default=0, ge=0, description="flimmer template (source min(50, total//10)).")
     checkpoint_every: int = Field(default=200, ge=1, description="~200-step checkpoint + sample cadence.")

@@ -65,9 +65,11 @@ training:
   max_grad_norm: 1.0
   gradient_accumulation_steps: 1
   uniform_prob: 0.30
-  # Scheduler CONFIRM resolved (operator 2026-07-10): precedent-faithful CONSTANT LR via
-  # min_lr_ratio 1.0 (LambdaLR floor = peak → flat 5e-5). Matches r1.
-  scheduler: cosine_with_min_lr  # label of the one built scheduler; min_lr_ratio 1.0 makes it constant
+  # Scheduler CONFIRM resolved (operator 2026-07-10): precedent-faithful CONSTANT LR. Kept as the
+  # cosine arm with min_lr_ratio 1.0 (floor = peak -> flat 5e-5) so this file's realized schedule is
+  # byte-identical to what r5 actually ran. NOTE 2026-09-03: build_scheduler now honours
+  # `scheduler: constant` directly; new configs should say that instead of this workaround.
+  scheduler: cosine_with_min_lr
   min_lr_ratio: 1.0  # CONSTANT LR (precedent-faithful; ledger deviation #2 resolved)
   warmup_steps: 0
   checkpoint_every: 200

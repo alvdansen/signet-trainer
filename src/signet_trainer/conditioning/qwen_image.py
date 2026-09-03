@@ -436,7 +436,14 @@ class QwenImageStrategy(TrainingStrategy):
         payload = _lookup(batch, QWEN_IMAGE_TEXT_BATCH_KEYS, "text condition")
         dropped = False
         if self.caption_dropout_rate > 0.0:
-            draw = torch.rand(1, generator=generator).item()
+            # The draw must live on the GENERATOR's device: torch.rand(1, generator=g) allocates on
+            # CPU, and the training step hands in a CUDA-bound generator (qwen_image_step.py:117-125),
+            # which raises "Expected a 'cpu' device type for generator but found 'cuda'" at step 1 —
+            # after the full weight load, x11 retries. Reproduced 2026-09-03. The tests never saw it
+            # because they pin device="cpu" and pass generator=None. Same form as the latent noise
+            # draw below (torch.randn(..., device=..., generator=...)).
+            draw_device = generator.device if generator is not None else "cpu"
+            draw = torch.rand(1, generator=generator, device=draw_device).item()
             dropped = draw < self.caption_dropout_rate
             if dropped:
                 empty = batch.get("empty_text_conditions", self.empty_text_conditions)

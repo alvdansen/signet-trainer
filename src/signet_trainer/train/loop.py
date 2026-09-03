@@ -67,21 +67,42 @@ def build_optimizer(model: Any, config: Any) -> Any:
 # --------------------------------------------------------------------------------------------------
 
 
-def build_scheduler(optimizer: Any, config: Any, total_steps: int) -> Any:
-    """Build a cosine ``LambdaLR`` with a ``min_lr_ratio`` floor and ``warmup_steps`` warmup.
+#: The schedules this function can build. Single-sourced here and in the schema Literal so a config
+#: value that names neither is refused at load, never silently mapped to a fallback arm.
+SCHEDULERS: tuple[str, ...] = ("constant", "cosine_with_min_lr")
 
-    Floor = ``min_lr_ratio`` (0.01) of the peak LR; warmup = ``warmup_steps`` (0) linear ramp.
-    Mirrors enochiatron ``build_scheduler`` (1466-1475) but parameterized from the flimmer template
-    (``cosine_with_min_lr`` / ``min_lr_ratio: 0.01`` / ``warmup_steps: 0``) — the operator's deviation from
-    the source's 0.1 floor / ``min(50, total//10)`` warmup.
+
+def build_scheduler(optimizer: Any, config: Any, total_steps: int) -> Any:
+    """Build the ``LambdaLR`` that ``training.scheduler`` names, with ``warmup_steps`` linear warmup.
+
+    ``constant``           — 1.0 × peak LR for every post-warmup step.
+    ``cosine_with_min_lr`` — cosine decay to a ``min_lr_ratio`` floor (flimmer template values:
+                             ``min_lr_ratio: 0.01`` / ``warmup_steps: 0``; enochiatron 1466-1475 with
+                             the operator's deviation from the source's 0.1 floor / ``min(50, total//10)``).
+
+    DEFECT THIS CLOSES (2026-09-03, found by the Bruno realism audit): this function ignored
+    ``training.scheduler`` entirely and always built the cosine arm. Thirteen configs declaring
+    ``scheduler: constant`` — all four Bruno v9 stages among them — silently trained under a decay to
+    1% of the configured LR, then the next chained stage restarted at full LR. ``min_lr_ratio: 1.0``
+    was the only way to obtain a constant schedule, and two campaign configs documented that
+    workaround as if it were the design. An unknown name is refused here as well as in the schema:
+    a typo must not fall through to whichever arm happens to be the default.
     """
     t = config.training
+    name = str(t.scheduler)
+    if name not in SCHEDULERS:
+        raise ValueError(
+            f"training.scheduler={name!r} is not a schedule this trainer builds; legal values are "
+            f"{list(SCHEDULERS)}."
+        )
     warmup_steps = t.warmup_steps
     floor = t.min_lr_ratio  # min_lr / lr == min_lr_ratio
 
     def lr_lambda(step: int) -> float:
         if warmup_steps > 0 and step < warmup_steps:
             return float(step) / float(max(1, warmup_steps))
+        if name == "constant":
+            return 1.0
         progress = float(step - warmup_steps) / float(max(1, total_steps - warmup_steps))
         return max(floor, 0.5 * (1.0 + math.cos(math.pi * progress)))
 

@@ -19,7 +19,7 @@
 #
 #   * ONE bucket at a 1536x1536 AREA budget. signet's qwen_image encoder is area-based with
 #     aspect preserved and a /32 snap, and it encodes each image ONCE - so there is no
-#     multi-bucket dilution here by construction. 1856x2304 lands at 1376x1728:
+#     multi-bucket dilution here by construction. 1856x2304 lands at 1376x1696 (encoder-measured; this comment said 1728 until 2026-09-03):
 #     74% of source linear, 55% of source pixels, on EVERY pass.
 #   * rank/alpha 16/16 (house doctrine for likeness; 42 came from an unrelated icon-style A/B).
 #   * single round, 3000 steps - NOT the 4-round chain. This is a hypothesis test, and the
