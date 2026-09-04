@@ -1446,6 +1446,15 @@ class QwenImageConfig(_Base):
       entrypoint. Band reading happens through the proven local diffusers path meanwhile.
     """
 
+    render_output_dir: str | None = Field(
+        default=None,
+        description="Where a qwen_image render lands: CHECKPOINTS_DIR/<render_output_dir>/samples_"
+        "qwen_image. None (the default) means under <output_dir>, next to the checkpoints the band "
+        "names. The band ALWAYS resolves under <output_dir>; this only moves the cells. It exists "
+        "because cells are skipped by filename (tag + prompt slug) and the filename does not encode "
+        "the base model, the negative prompt, cfg or steps — so re-rendering the same adapters on a "
+        "different base into the default directory would skip every cell as already rendered.",
+    )
     prompt_tokens_estimate: int = Field(
         default=256,
         ge=1,
@@ -2009,6 +2018,13 @@ class ValidationConfig(_Base):
     prompts: list[str] = Field(default_factory=list)
     frame_count: int = Field(default=49, ge=1)
     guidance_scale: float = Field(default=3.0, ge=0.0)
+    negative_prompt: str | None = Field(
+        default=None,
+        description="Negative prompt for render arms that take one (qwen_image today). None keeps "
+        "the family's own default (Qwen-Image ships a single space, which keeps true-CFG on). Set "
+        "it to render the way a checkpoint's card says to — Qwen-Image-2512's card drops the "
+        "positive 'Ultra HD, 4K' suffix and instead carries a long anti-AI-look negative.",
+    )
     num_samples: int = Field(default=1, ge=1)
     seed: int = Field(default=42)
 

@@ -1,0 +1,124 @@
+# Bruno v9 stage-4 @1000 adapter rendered on Qwen-Image-2512 — the cheapest realism test (plan Part B4).
+#
+# WHY THIS CONFIG EXISTS
+# ----------------------
+# Every Bruno campaign (v7, v8, v9) trained and rendered on the August-2025 Qwen/Qwen-Image. Qwen-
+# Image-2512 (2025-12-31) is architecture-identical - same transformer config, same tensor names
+# and shapes, so the v9 adapters load on it unchanged - and is the vendor's checkpoint for exactly
+# the fault we have: "significantly reduces the AI-generated look ... precisely captures age cues".
+# Before any new training, this renders the SAME adapter, SAME prompts, SAME seed and geometry on
+# 2512, with 2512's own inference recipe (true_cfg 4.0, 50 steps, NO positive suffix, the card's
+# anti-AI negative). Read against the existing Aug-2025 band cell for cell: the delta is what the
+# base alone buys.
+#
+# The cells land in their OWN directory (render_output_dir): the skip-if-exists resume keys on
+# tag + prompt slug, which do not encode the base model, so rendering into the v9 directory would
+# skip every cell as already done.
+#
+output_dir: bruno_v9_stage4              # stage 1 ran at the schema default; its checkpoints are at
+                                 # /checkpoints/outputs/checkpoint-step-*, verified by volume ls
+
+training_dims: [1536, 1536, 1]   # the training geometry. Renders at the scale the adapter saw;
+                                 # every cell shares it, so the base-vs-adapter read is clean.
+
+data:
+  # Unused by the sample arm (no batches are drawn) but the schema is one object for all modes.
+  preprocessed_data_root: /dataset/.precomputed_bruno_v9
+  metadata_path: /dataset/bruno_v9/metadata.jsonl
+  num_dataloader_workers: 2
+  batch_size: 1
+  resolution_buckets:
+    - 1536x1536x1
+
+lora:
+  # MUST match the checkpoints being loaded. Stage 1 trained 16/16; a mismatched rank would fail
+  # the adapter load rather than render quietly wrong, but stating it here keeps that guarantee
+  # in the config rather than in a memory of what stage 1 did.
+  rank: 16
+  alpha: 16
+  dropout: 0.0
+
+training:
+  # Not a training run. These fields are schema-required; the sample arm reads none of them except
+  # mixed_precision (which selects the render dtype) and seed.
+  max_steps: 1000
+  learning_rate: 5.0e-5
+  weight_decay: 0.01
+  optimizer: adamw8bit
+  betas: [0.9, 0.999]
+  eps: 1.0e-8
+  max_grad_norm: 1.0
+  gradient_accumulation_steps: 1
+  scheduler: constant
+  warmup_steps: 0
+  checkpoint_every: 250
+  mixed_precision: bf16
+  gradient_checkpointing: true
+  seed: 42
+
+model:
+  family: qwen_image
+  pipeline_root_id: qwen-image-2512
+  model_id: qwen-image-2512/transformer
+  text_encoder_id: qwen-image-2512/text_encoder
+  vae_id: qwen-image-2512/vae
+
+qwen_image:
+  prompt_tokens_estimate: 256
+  caption_dropout_rate: 0.0
+  max_packed_rows: 0
+  # THE BAND. Directory names exactly as they sit under CHECKPOINTS_DIR/<output_dir>, confirmed by
+  # `modal volume ls signe-trainer-checkpoints outputs`. Every 250 steps, so convergence is read
+  # from four points plus base rather than from a single endpoint — the shape that answered the
+  # last question (v7-vs-v8) instead of leaving it to argument.
+  render_output_dir: bruno_v9_s4_1000_on_2512   # cells here; the band still resolves under output_dir
+  render_checkpoint_band:
+    - checkpoint-step-01000-loss-0.0379
+
+validation:
+  frame_count: 1
+  seed: 42                       # identical to every earlier grid
+  guidance_scale: 4.0            # true_cfg_scale — Qwen-Image-2512's card value
+  num_inference_steps: 50        # the card's count; this render IS read for final quality
+  negative_prompt: "low resolution, low quality, deformed limbs, deformed fingers, oversaturated, waxy skin, no facial detail, over-smoothed, AI-generated look, chaotic composition, blurry distorted text"
+  # ^ English rendering of the 2512 card's negative (低分辨率，低画质，肢体畸形，手指畸形，画面过饱和，
+  #   蜡像感，人脸无细节，过度光滑，画面具有AI感。构图混乱。文字模糊，扭曲。). No positive suffix is
+  #   appended anywhere in the qwen_image arm.
+  # Held-out prompts: not in the training captions, and deliberately two different failure
+  # surfaces — harsh directional light on skin (where the plastic reads worst) and a flat studio
+  # backdrop (where identity and the costume binding read cleanest).
+  prompts:
+    - "close-up of bruno the foreman laughing, harsh midday sun, construction site behind him"
+    - "bruno the foreman, three-quarter view, plain white studio backdrop"
+
+modal:
+  hourly_rate_usd: 1.64          # [ASSUMED] A100-80GB $/hr — modal/cost.py's own annotation
+  # SAMPLE ARM CARRIES ZERO RETRIES, so the gate prices ONE container life, not eleven: a render
+  # resumes by skipping files that already exist, which makes a re-dispatch cheaper and more
+  # honest than a server-side retry.
+  #   ceiling = $1.64/hr x 0.6h x 1.5 margin x 1 life = $1.48
+  # 4 cells (base + 1 member) x 2 prompts at 1536 / 50 steps, plus a cold weights load.
+  est_hours: 0.4
+  cost_guardrail_usd: 5.0
+  # Ledger reads $261.99 booked after the four training stages (ceilings, not spend). The four
+  # band renders add $1.48 each -> $267.91, inside the $270 chain cap; nothing is raised here.
+  # RESIZED 2026-09-02 for MY defect, recorded rather than absorbed: the first four render
+  # dispatches passed release=True with a caller-supplied model to the arch gate, and every
+  # container died on the gate's ValueError - after the weights loaded and after each $1.48
+  # ceiling was booked. Four bookings, zero cells. Re-dispatch is four more bookings:
+  #     booked after the dead renders   $266.42
+  #     + four re-dispatches            $ 5.92   ->  $272.34
+  # Cap 276.0 covers that and still bites above it. Real cost of the dead runs: a few minutes of
+  # A100 each, well under a dollar total. (Chain cap history: bruno_v9_stage3.yaml.)
+  # RESIZED ONCE 2026-09-03 (plan Part D said one resize; this is it), arithmetic recorded:
+  #     ledger after the 2512 weights download        $278.57
+  #     + this render and its stage-4 twin, 2 x $0.98  $280.53   (1.64 x 0.4h x 1.5 x 1 life)
+  #     + v10 preprocess ceiling                      $282.03   (assumed $1.50)
+  #     + E1 stacking grid                            $283.53   (assumed $1.50)
+  #     + v10 training, 11 lives                      $329.53   (1.64 x 1.7h x 1.5 x 11)
+  session_cap_usd: 330.0
+  # Renders are dispatched DETACHED; the local watch is informational only, so it is short -
+  # four sequential dispatches at the 300 s default would spend 20 min just waiting to return.
+  dispatch_watch_seconds: 30
+
+seed: 42

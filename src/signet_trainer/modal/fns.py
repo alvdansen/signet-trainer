@@ -9010,7 +9010,10 @@ def qwen_image_sample(config_yaml: str) -> str:
     device = "cuda"
     dtype = torch.bfloat16 if config.training.mixed_precision == "bf16" else torch.float32
 
-    out_root = CHECKPOINTS_DIR / samples_root(config.output_dir, config.model.family)
+    # render_output_dir moves the CELLS; the band below still resolves under output_dir.
+    out_root = CHECKPOINTS_DIR / samples_root(
+        config.qwen_image.render_output_dir or config.output_dir, config.model.family
+    )
     out_root.mkdir(parents=True, exist_ok=True)
     print(
         f"[qwen_image_sample] {len(prompts)} prompt(s) x {len(band) + 1} column(s) "
@@ -9073,6 +9076,7 @@ def qwen_image_sample(config_yaml: str) -> str:
                 height=config.training_dims[1],
                 true_cfg=config.validation.guidance_scale,
                 steps=config.validation.num_inference_steps,
+                negative_prompt=config.validation.negative_prompt,
                 adapter=adapter,
             )
             made += 1

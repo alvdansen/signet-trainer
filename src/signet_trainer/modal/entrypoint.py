@@ -1680,7 +1680,9 @@ def main(config: str, approve: bool = False, mode: str = "train") -> None:
         # qwen_image_sample dispatch burned a container life to raise exactly this ValueError at
         # fns.py:9013, before a single weight loaded. The check is free and CPU-local; the
         # dispatch it guards is not.
-        render_root = samples_root(cfg.output_dir, cfg.model.family)
+        render_root = samples_root(
+            cfg.qwen_image.render_output_dir or cfg.output_dir, cfg.model.family
+        )
 
         qwen_image_sample_timeout_s = int(cfg.modal.est_hours * cfg.modal.timeout_margin * 3600)
         band = list(cfg.qwen_image.render_checkpoint_band)
