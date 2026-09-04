@@ -1,0 +1,95 @@
+# Bruno v10 — TRAIN on Qwen-Image-2512, ONE run, no chain (plan Part D).
+#
+# What changed vs v9, each with its reason:
+#   base        Qwen-Image-2512 (2025-12-31; architecture-identical; the vendor's reduced-AI-look checkpoint)
+#   data        round-A set: 32 originals + 15 face crops, sentence captions, every garment named, trigger renamed
+#   LR          1e-4 CONSTANT, honoured (v9 asked for constant at 5e-5 and ran cosine to 5e-7 - trainer defect)
+#   steps       2500 in one run; the four-stage chain re-smoothed at every warm start
+#   geometry    one 1344^2-area bucket (Qwen native ~1328^2), aspect preserved, one encode per image
+#   timestep    bsmntw bell weighting OFF (timestep_weighting: false). NOTE the training draw is
+#               ai-toolkit's discrete-uniform grid with NO flow-shift (train/qwen_image_step.py:7-16);
+#               a qwen_shift-equivalent training knob does not exist in signet - documented gap, not
+#               a setting. EMA: not available in signet - same status.
+#   dropout     caption_dropout_rate 0.1 (was 0.0 in every v9 run; the knob itself crashed on CUDA until 2026-09-03)
+#   rank/alpha  16/16 unchanged; adamw8bit / wd 0.01 / bf16 / qfloat8 base unchanged
+#   selection   the 250-step band rendered on Modal + native-res face crops; NEVER loss
+#
+training_dims: [1344, 1344, 1]
+
+data:
+  preprocessed_data_root: /dataset/.precomputed_bruno_v10
+  metadata_path: /dataset/bruno_v10/metadata.jsonl
+  num_dataloader_workers: 2
+  batch_size: 1
+  resolution_buckets:
+    - 1344x1344x1
+
+lora:
+  # 16/16 - the change under test. rank == alpha keeps PEFT scale at 1.0, the only regime this
+  # program has measured. Lower rank has less capacity to overwrite the base model's texture
+  # statistics, which is precisely the thing being lost.
+  rank: 16
+  alpha: 16
+  dropout: 0.0
+  # target_modules omitted: the family default is the anchored 14-leaf path regex
+  # (840 modules across 60 blocks), measured on these exact weights.
+
+training:
+  max_steps: 2500
+  learning_rate: 1.0e-4      # every reference likeness recipe; v9 asked 5e-5 and got a cosine decay it never asked for
+  weight_decay: 0.01
+  optimizer: adamw8bit
+  betas: [0.9, 0.999]
+  eps: 1.0e-8
+  max_grad_norm: 1.0
+  gradient_accumulation_steps: 1
+  scheduler: constant        # HONOURED since 2026-09-03 (build_scheduler ignored this field before)
+  warmup_steps: 0
+  checkpoint_every: 250      # the band: 250/500/.../2500
+  mixed_precision: bf16
+  gradient_checkpointing: true
+  seed: 42
+
+model:
+  family: qwen_image
+  pipeline_root_id: qwen-image-2512
+  model_id: qwen-image-2512/transformer
+  text_encoder_id: qwen-image-2512/text_encoder
+  vae_id: qwen-image-2512/vae
+
+qwen_image:
+  timestep_weighting: false  # bell OFF: the bsmntw curve under-samples the low-noise band where skin texture is learned (audit S4)
+  prompt_tokens_estimate: 256
+  caption_dropout_rate: 0.1
+  max_packed_rows: 0         # ceiling DISABLED - unmeasured at this sequence length, and the
+                             # banner must say so rather than refuse against a guessed number
+
+modal:
+  hourly_rate_usd: 1.64      # [ASSUMED] A100-80GB $/hr - modal/cost.py's own annotation
+  # est_hours 5.6 [MEASURED, one sample]: v9 stage 3 -> stage 4 ledger timestamps 00:39 -> 03:51 = 3.2 h
+  # for 1000 steps at the 1536^2 area (incl. ~10 min cold load); v10 is 2500 steps at 0.77x the pixels
+  # -> 2.5 x 3.0 h x 0.77 ~= 5.6 h. The v9 configs declared 1.7 h and were wrong by ~2x.
+  #     ceiling  = $1.64/hr x 5.6h x 1.5 margin x 11 lives = $151.54   (the gate books THIS)
+  #     expected = $1.64/hr x 5.6h x 1 life                 =   $9.18
+  # SESSION CAP resized a second time (the 330 arithmetic in bruno_v9_s2_250_on_2512.yaml assumed
+  # the declared 1.7 h and a $46 training ceiling):
+  #     booked after the two 2512 renders            $280.54
+  #     + v10 preprocess ceiling                      $282.04   (assumed $1.50)
+  #     + E1 stacking grid                            $283.54   (assumed $1.50)
+  #     + v10 training ceiling                        $435.08
+  # Cap 440.0 covers that and still bites above it.
+  # ⚠ DECLARED, NOT MEASURED at this sequence length. The validated qwen_image smoke ran at
+  # 1024 (4352 packed rows); this run is 9288 image rows, ~2.3x, and neither VRAM nor s/it has
+  # been measured there. est_hours is deliberately generous so the gate prices the real ceiling.
+  est_hours: 5.6
+  cost_guardrail_usd: 160.0
+  # SESSION CAP RAISED on Timothy's explicit instruction, 2026-08-31: "raise the session cap and
+  # launch both". Covers the ledger's existing $29.52 of BOOKED CEILINGS (actual spend to date is
+  # ~$11.50 - the ledger books worst case, not spend) plus this run's two arms: preprocess $0.98
+  # and train $12.30 = $42.80. Set to 45.0 for headroom, not to disable the gate.
+  session_cap_usd: 440.0
+
+seed: 42
+
+validation:
+  frame_count: 1

@@ -1,0 +1,80 @@
+# Bruno v10 — PREPROCESS on Qwen-Image-2512 (plan Part C, step "upload -> preprocess").
+#
+# Round-A data: the client's 38 frames minus six generator-defect files (16, 33, 36, 23, 20, 30),
+# plus 15 native-resolution head-and-shoulders crops of the waist-up frames, re-captioned in the
+# audit's sentence template with every garment named every time and the trigger renamed. 47 rows.
+#
+# Geometry: ONE bucket at a 1344x1344 AREA budget (1328^2 is Qwen-Image's native area; 1328 is not
+# /32-divisible and the encoder snaps to /32, so the budget is stated as 1344^2 = +2.4%). The
+# encoder is area-based, aspect preserved, one encode per image: 1856x2304 sources land near
+# 1184x1472. Face crops are square and land at 1344x1344.
+#
+# caption_dropout_rate 0.1 HERE so preprocess caches the empty-caption payload the train arm swaps
+# in on dropped steps (the knob that crashed on CUDA until 2026-09-03, and was 0.0 in every v9 run).
+#
+training_dims: [1344, 1344, 1]
+
+data:
+  preprocessed_data_root: /dataset/.precomputed_bruno_v10
+  metadata_path: /dataset/bruno_v10/metadata.jsonl
+  num_dataloader_workers: 2
+  batch_size: 1
+  resolution_buckets:
+    - 1344x1344x1
+
+lora:
+  # 16/16 - the change under test. rank == alpha keeps PEFT scale at 1.0, the only regime this
+  # program has measured. Lower rank has less capacity to overwrite the base model's texture
+  # statistics, which is precisely the thing being lost.
+  rank: 16
+  alpha: 16
+  dropout: 0.0
+  # target_modules omitted: the family default is the anchored 14-leaf path regex
+  # (840 modules across 60 blocks), measured on these exact weights.
+
+training:
+  max_steps: 3000
+  learning_rate: 5.0e-5      # unchanged from the proven house recipe
+  weight_decay: 0.01
+  optimizer: adamw8bit
+  betas: [0.9, 0.999]
+  eps: 1.0e-8
+  max_grad_norm: 1.0
+  gradient_accumulation_steps: 1
+  scheduler: constant
+  warmup_steps: 0
+  checkpoint_every: 250      # keep the whole band - it is how the last question got answered
+  mixed_precision: bf16
+  gradient_checkpointing: true
+  seed: 42
+
+model:
+  family: qwen_image
+  pipeline_root_id: qwen-image-2512
+  model_id: qwen-image-2512/transformer
+  text_encoder_id: qwen-image-2512/text_encoder
+  vae_id: qwen-image-2512/vae
+
+qwen_image:
+  prompt_tokens_estimate: 256
+  caption_dropout_rate: 0.1
+  max_packed_rows: 0         # ceiling DISABLED - unmeasured at this sequence length, and the
+                             # banner must say so rather than refuse against a guessed number
+
+modal:
+  hourly_rate_usd: 1.64      # [ASSUMED] A100-80GB $/hr - modal/cost.py's own annotation
+  # ⚠ DECLARED, NOT MEASURED at this sequence length. The validated qwen_image smoke ran at
+  # 1024 (4352 packed rows); this run is 9288 image rows, ~2.3x, and neither VRAM nor s/it has
+  # been measured there. est_hours is deliberately generous so the gate prices the real ceiling.
+  est_hours: 0.4
+  cost_guardrail_usd: 160.0
+  # SESSION CAP RAISED on Timothy's explicit instruction, 2026-08-31: "raise the session cap and
+  # launch both". Covers the ledger's existing $29.52 of BOOKED CEILINGS (actual spend to date is
+  # ~$11.50 - the ledger books worst case, not spend) plus this run's two arms: preprocess $0.98
+  # and train $12.30 = $42.80. Set to 45.0 for headroom, not to disable the gate.
+  session_cap_usd: 440.0
+
+seed: 42
+
+validation:
+  frame_count: 1
