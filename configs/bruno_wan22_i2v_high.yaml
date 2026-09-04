@@ -1,0 +1,56 @@
+# Bruno — Wan 2.2 A14B i2v, HIGH-noise expert, through signet (Lane 2 Step 1 definition-of-done run).
+#
+# The live twin of configs/wan22_bruno_i2v_high.example.yaml: same recipe, same dataset, plus the
+# session ledger/cap this project runs under. Purpose: reproduce lora-gym's argv byte-for-byte
+# (tests/test_wan22_musubi_stage.py already proves the argv) AND its adapter (same seed 42, same
+# 47 stills, same captions) so Step 1's runner is validated against the oracle it transcribes.
+# The low-expert sibling = wan_expert: low + model_id ..._low_noise_... + output_dir ..._low.
+#
+# Dataset: signe-trainer-dataset:bruno_v10/images/ — 47 jpg (32 originals + 15 native face crops)
+# with per-image .txt captions (the same files lora-gym trains on). musubi caches latents + text
+# embeddings under cache_root inside the run; the dataset Volume is not committed by the wan stage,
+# so the cache is rebuilt per container (minutes, not hours).
+#
+# Weights: staged by modal/fns.download_wan22_weights(task="i2v") under <weights>/wan2.2/.
+
+training_dims: [720, 1280, 1]      # W, H, frames — stills (N*4+1 with N=0); 16-px multiples
+data:
+  preprocessed_data_root: /dataset/bruno_v10
+  caption_extension: ".txt"
+  enable_bucket: true
+  bucket_no_upscale: true
+  sources:
+    - id: stills
+      kind: image
+      directory: /dataset/bruno_v10/images
+      cache_root: /dataset/bruno_v10/images/cache
+      resolution: [720, 1280]
+      extraction: image
+      num_repeats: 1
+      batch_size: 1
+training:
+  max_steps: 2350                  # accounting basis ONLY: 47 stills x 50 epochs (musubi is epoch-driven)
+model:
+  family: wan
+  wan_engine: musubi
+  wan_generation: "2.2"
+  wan_task: i2v
+  wan_expert: high
+  model_id: wan2.2/wan2.2_i2v_high_noise_14B_fp16.safetensors   # --dit  (this expert)
+  vae_id: wan2.2/wan_2.1_vae.safetensors                          # --vae
+  text_encoder_id: wan2.2/models_t5_umt5-xxl-enc-bf16.pth         # --t5
+offload:
+  blocks_to_swap: 0                # A100-80GB: the oracle ran without swap; keep the argv identical to it
+modal:
+  hourly_rate_usd: 1.64            # [ASSUMED] A100-80GB $/hr — modal/cost.py's own annotation
+  # est_hours 2.5 [MEASURED 2026-09-04, lora-gym low run]: 3.22 s/it x 2350 steps = 2.10 h, plus
+  # cold load (two cache passes + 28.6 GB expert read). wan_train carries no retries (1 life):
+  #     ceiling  = $1.64/hr x 2.5 h x 1.5 margin x 1 life = $6.15   (the gate books THIS)
+  #     expected = $1.64/hr x 2.5 h                        = $4.10
+  est_hours: 2.5
+  cost_guardrail_usd: 10.0
+  # SESSION CAP: ledger booked ceilings $595.91 (2026-09-04) + this run's $6.15 = $602.06.
+  # 605.0 covers it and still bites above it (the low sibling needs its own resize: +$6.15).
+  session_cap_usd: 605.0
+seed: 42
+output_dir: outputs/bruno_wan22_i2v_high
