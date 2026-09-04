@@ -61,10 +61,19 @@ qwen_image:
   # `modal volume ls signe-trainer-checkpoints outputs`. Every 250 steps, so convergence is read
   # from four points plus base rather than from a single endpoint — the shape that answered the
   # last question (v7-vs-v8) instead of leaving it to argument.
-  # FILL AFTER TRAINING from `modal volume ls signe-trainer-checkpoints bruno_v10` — the names carry the
-  # loss suffix, which is unknown until the run writes them. Ten members (250 ... 2500) + base = 11 columns.
+  # Filled 2026-09-04 from `modal volume ls signe-trainer-checkpoints bruno_v10` (fc-01M1NCDS65A819SA5H3NFMCPB0,
+  # 2500/2500, cold start verified). Ten members + base = 11 columns x 6 prompts = 66 cells.
   render_checkpoint_band:
-    - checkpoint-step-00250-loss-FILLME
+    - checkpoint-step-00250-loss-0.0407
+    - checkpoint-step-00500-loss-0.0609
+    - checkpoint-step-00750-loss-0.0195
+    - checkpoint-step-01000-loss-0.0260
+    - checkpoint-step-01250-loss-0.6695
+    - checkpoint-step-01500-loss-0.1428
+    - checkpoint-step-01750-loss-0.0540
+    - checkpoint-step-02000-loss-0.0200
+    - checkpoint-step-02250-loss-0.0217
+    - checkpoint-step-02500-loss-0.3800
 
 validation:
   frame_count: 1
@@ -113,7 +122,12 @@ modal:
   #     + v10 preprocess ceiling                      $282.03   (assumed $1.50)
   #     + E1 stacking grid                            $283.53   (assumed $1.50)
   #     + v10 training, 11 lives                      $329.53   (1.64 x 1.7h x 1.5 x 11)
-  session_cap_usd: 590.0   # see bruno_v10.yaml: $584.60 booked after the re-dispatch + $2.95 here = $587.55
+  # RESIZED 2026-09-04 for MY defect: the first band dispatch (fc-01M1NXKXBTVP88ZH54HEEKG5G1) went out with the
+  # placeholder still in the band (the fill step failed on a /tmp path the Windows python cannot see, and
+  # the dispatch was not gated on it). Cancelled; $2.95 booked for nothing (~$0.20 real). Ceilings:
+  #     booked incl. the dead band dispatch   $587.55
+  #     + this re-dispatch                    $590.50
+  session_cap_usd: 595.0
   # Renders are dispatched DETACHED; the local watch is informational only, so it is short -
   # four sequential dispatches at the 300 s default would spend 20 min just waiting to return.
   dispatch_watch_seconds: 30
