@@ -12,6 +12,12 @@
 # caption_dropout_rate 0.1 HERE so preprocess caches the empty-caption payload the train arm swaps
 # in on dropped steps (the knob that crashed on CUDA until 2026-09-03, and was 0.0 in every v9 run).
 #
+# output_dir was MISSING in the first dispatch (2026-09-04, fc-01M1NBXTA4E9MXCBYWH8QYB7FT): the schema default
+# is 'outputs', where v9 stage 1 wrote its checkpoints, and CheckpointManager auto-RESUMED from
+# outputs/checkpoint-step-01000 — a warm start from an Aug-base adapter, not the clean run. Run
+# cancelled a few steps in; $151.54 ceiling booked for nothing (~$0.50 real). Never omit this key.
+output_dir: bruno_v10
+
 training_dims: [1344, 1344, 1]
 
 data:
@@ -72,7 +78,7 @@ modal:
   # launch both". Covers the ledger's existing $29.52 of BOOKED CEILINGS (actual spend to date is
   # ~$11.50 - the ledger books worst case, not spend) plus this run's two arms: preprocess $0.98
   # and train $12.30 = $42.80. Set to 45.0 for headroom, not to disable the gate.
-  session_cap_usd: 440.0
+  session_cap_usd: 590.0   # see bruno_v10.yaml (re-dispatch after the missing-output_dir defect)
 
 seed: 42
 
