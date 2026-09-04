@@ -1,0 +1,46 @@
+# dataset-config-modal.toml
+# Dataset configuration for Wan LoRA training on Modal
+# Works with all templates (Wan 2.1 and 2.2, T2V and I2V)
+#
+# HOW TO USE:
+#   1. Copy this file next to your training script and rename to dataset-config.toml
+#   2. Edit the paths below to point to YOUR dataset on the Modal volume
+#   3. Use forward slashes (/) in all paths
+#
+# See guides/DATASET_CONFIG_GUIDE.md for all available options.
+
+[general]
+caption_extension = ".txt"
+enable_bucket = true
+bucket_no_upscale = true
+
+# --- Still images ---
+[[datasets]]
+image_directory = "/datasets/datasets/your_character/images"
+cache_directory = "/datasets/datasets/your_character/images/cache"
+resolution = [720, 1280]
+batch_size = 1
+num_repeats = 1
+
+# --- Short video clips (high-res, 21 frames) ---
+# Delete this block if you only have images.
+[[datasets]]
+video_directory = "/datasets/datasets/your_character/videos"
+cache_directory = "/datasets/datasets/your_character/videos/cache_1"
+resolution = [1280, 720]
+batch_size = 1
+num_repeats = 1
+frame_extraction = "head"
+target_frames = [1, 21]
+
+# --- Longer video clips (medium-res, 45 frames) ---
+# Delete this block if you only have images.
+[[datasets]]
+video_directory = "/datasets/datasets/your_character/videos"
+cache_directory = "/datasets/datasets/your_character/videos/cache_2"
+resolution = [960, 544]
+batch_size = 1
+num_repeats = 1
+frame_extraction = "uniform"
+target_frames = [45]
+frame_sample = 2

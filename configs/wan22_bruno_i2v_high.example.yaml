@@ -1,0 +1,54 @@
+# Wan 2.2 A14B — the HIGH-noise expert of a two-run image→video character LoRA (Bruno v10 stills).
+#
+# A Wan 2.2 concept is TWO runs, one LoRA per expert, loaded one-per-expert at inference:
+#   this file          wan_expert: high  -> timesteps [900, 1000], dim 8,  lr 1e-4, 50 epochs
+#   the _low sibling   wan_expert: low   -> timesteps [0, 900],    dim 42, lr 8e-5, 50 epochs
+# Everything else — dataset, task, seed, output layout — is identical between the pair, and the
+# recipe is LOCKED (runners/wan_musubi.WAN22_MUSUBI_RECIPE, transcribed from lora-gym's
+# templates/modal/train_wan22_i2v.py — docs/source-methods/lora-gym-wan22/). lora.* / training.*
+# are refused on this family for the same reason they are on Wan 2.1: musubi owns the network,
+# the optimizer and the schedule.
+#
+# Weights: `modal run -m signet_trainer.modal.fns::download_wan22_weights --task i2v` stages the
+# two experts + VAE + umT5 under <weights>/wan2.2/ and prints these ids. NO clip_id — Wan 2.2 has
+# no open-CLIP branch and a set value is refused at config load.
+#
+# Dataset: an IMAGE-ONLY source is the point of Stage 0 — stills train the i2v experts as
+# single-frame latents (the lora-gym TOML's `[[datasets]]` image block, resolution [720, 1280]).
+# Video sources are added the same way (kind: video, extraction/target_frames) for Stage 2's mixed
+# buckets; nothing in the recipe changes.
+
+training_dims: [720, 1280, 1]      # W, H, frames — 1 = stills (N*4+1 with N=0); 16-px multiples
+data:
+  preprocessed_data_root: /dataset/bruno_v10
+  caption_extension: ".txt"
+  enable_bucket: true
+  bucket_no_upscale: true
+  sources:
+    - id: stills
+      kind: image
+      directory: /dataset/bruno_v10/images
+      cache_root: /dataset/bruno_v10/images/cache
+      resolution: [720, 1280]
+      extraction: image
+      num_repeats: 1
+      batch_size: 1
+training:
+  max_steps: 2350                  # accounting basis ONLY: 47 stills x 50 epochs; musubi is epoch-driven
+model:
+  family: wan
+  wan_engine: musubi
+  wan_generation: "2.2"
+  wan_task: i2v
+  wan_expert: high
+  model_id: wan2.2/wan2.2_i2v_high_noise_14B_fp16.safetensors   # --dit  (this expert)
+  vae_id: wan2.2/wan_2.1_vae.safetensors                          # --vae  (shared with 2.1)
+  text_encoder_id: wan2.2/models_t5_umt5-xxl-enc-bf16.pth         # --t5   (shared with 2.1)
+offload:
+  blocks_to_swap: 0                # >0 -> musubi's own --blocks_to_swap (the reference offloader)
+modal:
+  hourly_rate_usd: 1.64            # [ASSUMED] A100-80GB $/hr — modal/cost.py's own annotation (house convention)
+  cost_guardrail_usd: 40.0
+  est_hours: 3.0                   # measured on lora-gym Stage 0: ~2.5 h per expert, 47 stills, 50 epochs
+seed: 42
+output_dir: outputs/bruno_wan22_i2v_high

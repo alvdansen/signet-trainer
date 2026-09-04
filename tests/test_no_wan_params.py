@@ -73,7 +73,10 @@ _WAN_TOKENS_ALWAYS = ("UniPC", "frames=33", "guidance_scale=5", "num_inference_s
 #: family's set is refused — including Wan's 4.0, which is what the original token guarded against.
 _ALLOWED_SHIFT_VALUES = {
     "qwen_edit_": {"3.0", "7.0"},   # METHOD §8: edit 3.0, base Qwen-Image 7.0
-    "wan_": {"7.0"},                # musubi --discrete_flow_shift 7.0 (runners/wan_musubi.py)
+    # musubi --discrete_flow_shift: 7.0 = the Wan 2.1 recipe, 5.0 = the Wan 2.2 A14B recipe
+    # (runners/wan_musubi.py, WAN_MUSUBI_RECIPE / WAN22_MUSUBI_RECIPE). One value per
+    # recipe; a third literal is a surprise.
+    "wan_": {"7.0", "5.0"},
     "h3_": set(),                   # H3 pins no static shift; any literal here is a surprise
 }
 

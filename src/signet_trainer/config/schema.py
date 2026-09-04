@@ -473,6 +473,32 @@ class ModelConfig(_Base):
         "surface, which is the engine's reason to exist. A non-default value under "
         "model.family != 'wan' is refused by _cross_field_checks (lean field-split).",
     )
+    wan_generation: Literal["2.1", "2.2"] = Field(
+        default="2.1",
+        description="Wan checkpoint GENERATION discriminator, meaningful only when model.family "
+        "== 'wan' (the ltx_generation shape). '2.1' (default — every existing config "
+        "byte-identical) is the single-DiT t2v-14B recipe. '2.2' is the A14B mixture of two "
+        "experts trained ONE LoRA PER EXPERT (runners/wan_musubi.WAN22_MUSUBI_RECIPE, "
+        "transcribed from lora-gym): model_id names ONE expert's DiT, wan_expert says which, "
+        "wan_task picks t2v-A14B / i2v-A14B, and clip_id must be UNSET (no open-CLIP branch). "
+        "musubi engine only for now — wan_engine 'native' + '2.2' is refused (Step 2 of the "
+        "Lane 2 design). A non-default value under model.family != 'wan' is refused.",
+    )
+    wan_task: Literal["t2v", "i2v"] = Field(
+        default="t2v",
+        description="Wan training task. Under generation 2.1 only 't2v' is legal (the locked "
+        "recipe is t2v-14B). Under 2.2 it selects --task t2v-A14B / i2v-A14B AND the expert "
+        "boundary (875 / 900) AND whether the latent cache is written with --i2v. A "
+        "non-default value under model.family != 'wan' is refused.",
+    )
+    wan_expert: Literal["high", "low"] | None = Field(
+        default=None,
+        description="Wan 2.2 ONLY: which expert this run trains — 'high' (timesteps "
+        "[boundary, 1000], dim 8, lr 1e-4) or 'low' ([0, boundary], dim 42, lr 8e-5). REQUIRED "
+        "under generation 2.2, refused under 2.1 and under every other family. The entrypoint "
+        "gap check additionally requires model.model_id's filename to name the same expert, "
+        "so a 'high' run cannot be handed the low-noise DiT.",
+    )
     vae_id: str | None = Field(
         default=None,
         description="H3 / qwen_edit: VAE dir or file under WEIGHTS_DIR (e.g. 'minimax-h3/vae', "
@@ -1633,7 +1659,10 @@ class OffloadConfig(_Base):
     blocks_to_swap: int = Field(
         default=0,
         ge=0,
-        description="0 = no block-swap (baseline; D-OFF-1). >0 harvested-but-UNVALIDATED on LTX.",
+        description="0 = no block-swap (baseline; D-OFF-1). >0 harvested-but-UNVALIDATED on LTX. "
+        "family wan + wan_engine musubi + wan_generation '2.2': passed straight through as "
+        "musubi's own --blocks_to_swap (the reference offloader, NOT signet's "
+        "offload/block_swap.py) — the one path where the value is known to do something.",
     )
 
 
@@ -2954,7 +2983,8 @@ class SignetConfig(_Base):
             raise ValueError(
                 f"family 'wan' does not read {offenders}. musubi owns the optimizer, the schedule "
                 f"and the network — every one of these is hard-overridden by "
-                f"runners/wan_musubi.WAN_MUSUBI_RECIPE (task, network_dim, discrete_flow_shift, "
+                f"runners/wan_musubi.WAN_MUSUBI_RECIPE (2.1) / WAN22_MUSUBI_RECIPE (2.2) (task, "
+                f"network_dim, discrete_flow_shift, "
                 f"max_train_epochs and the transcribed argv), so a value here does not change the "
                 f"run: it changes the CONFIG THAT SHIPS BESIDE THE ADAPTER, which then describes a "
                 f"run nobody performed. That is why this is refused rather than warned about "
@@ -2962,7 +2992,8 @@ class SignetConfig(_Base):
                 f"        training.max_steps is the one exception and is deliberately readable: it "
                 f"is signet's accounting basis for the cost line and is NOT passed to musubi, which "
                 f"is epoch-driven.\n"
-                f"        To change the recipe, change WAN_MUSUBI_RECIPE — and that is a ruling, "
+                f"        To change the recipe, change WAN_MUSUBI_RECIPE / WAN22_MUSUBI_RECIPE — and that "
+                f"is a ruling, "
                 f"because the recipe is a transcription of a proven run, not a set of knobs."
             )
 
@@ -3090,6 +3121,18 @@ class SignetConfig(_Base):
                 f"{self.model.family!r}: the engine discriminator is read only on family 'wan' "
                 f"(train/wan_step.py vs the musubi runner) and would be silently ignored here. "
                 f"Remove it or set model.family: wan."
+            )
+        if self.model.family != "wan" and (
+            self.model.wan_generation != "2.1"
+            or self.model.wan_task != "t2v"
+            or self.model.wan_expert is not None
+        ):
+            raise ValueError(
+                f"model.wan_generation={self.model.wan_generation!r} / "
+                f"wan_task={self.model.wan_task!r} / wan_expert={self.model.wan_expert!r} while "
+                f"model.family is {self.model.family!r}: these are read only on family 'wan' "
+                f"(runners/wan_musubi) and would be silently ignored here. Remove them or set "
+                f"model.family: wan."
             )
         # LTX-2.5 Stage 1 — split-layout fail-fast (moves a certain upstream ValueError off a
         # metered container, LTX25_UPSTREAM_DIFF.md §C: resolve_video_vae_path/
@@ -3613,6 +3656,46 @@ class SignetConfig(_Base):
             if self.qwen_image.max_packed_rows:
                 validate_qwen_edit_row_budget(layout.total, self.qwen_image.max_packed_rows)
         elif self.model.family == "wan":
+            # Wan 2.2 (A14B, two experts) — the generation's own rules, each a refusal rather
+            # than a default: which expert a run trains is a declared fact, never inferred from
+            # a filename, and the CLIP slot that 2.1 REQUIRES is one 2.2 has no consumer for.
+            if self.model.wan_generation == "2.2":
+                if self.model.wan_engine != "musubi":
+                    raise ValueError(
+                        "model.wan_generation is '2.2' with wan_engine 'native': signet's native "
+                        "wan loop (train/wan_step.py) loads ONE Wan 2.1 DiT and has no expert "
+                        "registry, boundary-masked loss or expert switch (Lane 2 Step 2 — the "
+                        "flimmer port). Use wan_engine: musubi, whose 2.2 recipe is the proven "
+                        "lora-gym method."
+                    )
+                if self.model.wan_expert is None:
+                    raise ValueError(
+                        "model.wan_generation is '2.2' but model.wan_expert is unset: a Wan 2.2 "
+                        "concept is TWO runs, one LoRA per expert, and each run must declare "
+                        "which side of the timestep boundary it trains ('high' or 'low'). It is "
+                        "not inferred from model_id — the entrypoint cross-checks the two."
+                    )
+                if self.model.clip_id:
+                    raise ValueError(
+                        f"model.clip_id is {self.model.clip_id!r} under wan_generation '2.2': "
+                        f"Wan 2.2 A14B has no open-CLIP branch and neither musubi cache pass nor "
+                        f"wan_train_network.py receives --clip for it (lora-gym "
+                        f"train_wan22_i2v.py:397,405-421). Remove clip_id — a config naming a "
+                        f"component no part of the run reads is the lean-field-split failure."
+                    )
+            else:
+                if self.model.wan_expert is not None:
+                    raise ValueError(
+                        f"model.wan_expert is {self.model.wan_expert!r} under wan_generation "
+                        f"'2.1': Wan 2.1 has ONE DiT and no expert boundary, so the value would "
+                        f"be silently ignored. Remove it or set wan_generation: '2.2'."
+                    )
+                if self.model.wan_task != "t2v":
+                    raise ValueError(
+                        f"model.wan_task is {self.model.wan_task!r} under wan_generation '2.1': "
+                        f"the locked 2.1 recipe is t2v-14B (runners/wan_musubi.WAN_MUSUBI_RECIPE) "
+                        f"and has no i2v arm. Set wan_generation: '2.2' for i2v-A14B."
+                    )
             # NATIVE-engine requirements first (W5): diffusers component DIRECTORIES + the
             # pipeline root (tokenizer), the qwen_image shape — the musubi engine keeps its
             # single-file ids untouched.

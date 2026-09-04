@@ -1042,12 +1042,22 @@ def _wan_batch_note(cfg: object) -> str:
     card, and inventing one to feed a money gate is the opposite of what the gate is for.
     """
     from signet_trainer.modal.cost import format_wan_batch_line, wan_batch_estimate  # noqa: PLC0415
-    from signet_trainer.runners.wan_musubi import WAN_MUSUBI_RECIPE  # noqa: PLC0415
+    from signet_trainer.runners.wan_musubi import (  # noqa: PLC0415
+        WAN22_MUSUBI_RECIPE,
+        WAN_MUSUBI_RECIPE,
+    )
+
+    # Epochs come off the recipe the run will actually execute: the 2.2 recipe's are
+    # PER EXPERT (lora-gym EXPERT_CONFIG), the 2.1 recipe's a single number.
+    if getattr(cfg.model, "wan_generation", "2.1") == "2.2":
+        epochs = int(WAN22_MUSUBI_RECIPE.expert(str(cfg.model.wan_expert)).max_train_epochs)
+    else:
+        epochs = WAN_MUSUBI_RECIPE.max_train_epochs
 
     return format_wan_batch_line(
         wan_batch_estimate(
             sources=_wan_source_views(cfg),
-            max_train_epochs=WAN_MUSUBI_RECIPE.max_train_epochs,
+            max_train_epochs=epochs,
             declared_max_steps=int(cfg.training.max_steps),
             est_hours=float(cfg.modal.est_hours),
         )
@@ -1072,15 +1082,23 @@ def _wan_components(cfg: object) -> object:
     """
     from signet_trainer.config.schema import ModelConfig  # noqa: PLC0415
     from signet_trainer.runners.wan_musubi import (  # noqa: PLC0415
+        WAN22_COMPONENT_CONFIG_FIELDS,
         WAN_COMPONENT_CONFIG_FIELDS,
+        wan22_resolve_component_ids,
         wan_resolve_component_ids,
     )
 
-    return wan_resolve_component_ids(
+    # Generation picks the resolver AND the field table: 2.2 reads three ids and REFUSES a
+    # set clip_id; 2.1 reads four and refuses its absence. Same defaults derivation for both.
+    if getattr(cfg.model, "wan_generation", "2.1") == "2.2":
+        resolve, fields = wan22_resolve_component_ids, WAN22_COMPONENT_CONFIG_FIELDS
+    else:
+        resolve, fields = wan_resolve_component_ids, WAN_COMPONENT_CONFIG_FIELDS
+    return resolve(
         cfg.model,
         schema_defaults={
             field: ModelConfig.model_fields[field].default
-            for field in WAN_COMPONENT_CONFIG_FIELDS.values()
+            for field in fields.values()
             if field in ModelConfig.model_fields
         },
     )
@@ -1207,6 +1225,33 @@ def _wan_config_gaps(cfg: object, *, mode: str) -> list[str]:
     except NotImplementedError as exc:
         gaps.append(str(exc))
 
+    # (7) Wan 2.2 ONLY — the DECLARED expert and the DiT FILENAME must agree. Which expert a
+    # run trains is a config fact (model.wan_expert) and which checkpoint it loads is another
+    # (model.model_id); the two are independent strings, and musubi will happily train a
+    # 'high' window against the low-noise expert's weights at an ordinary-looking loss. The
+    # Comfy-Org and lora-gym naming both put ``high_noise`` / ``low_noise`` in the leaf, so the
+    # check is exact rather than heuristic; a leaf naming NEITHER is refused too, because an
+    # unnameable expert is not one this gate can vouch for.
+    if getattr(cfg.model, "wan_generation", "2.1") == "2.2":
+        expert = str(getattr(cfg.model, "wan_expert", "") or "")
+        leaf = str(getattr(cfg.model, "model_id", "") or "").rsplit("/", 1)[-1].lower()
+        other = {"high": "low", "low": "high"}.get(expert, "")
+        if expert and f"{other}_noise" in leaf:
+            gaps.append(
+                f"model.wan_expert is {expert!r} but model.model_id names the {other}-noise "
+                f"expert ({leaf!r}): the {expert} timestep window would be trained against "
+                f"the OTHER expert's weights, at an ordinary-looking loss. WHAT LANDS IT: point "
+                f"model_id at wan2.2/wan2.2_<task>_{expert}_noise_14B_fp16.safetensors."
+            )
+        elif expert and f"{expert}_noise" not in leaf:
+            gaps.append(
+                f"model.wan_expert is {expert!r} but model.model_id's filename ({leaf!r}) does "
+                f"not say '{expert}_noise', so this gate cannot confirm the DiT is the "
+                f"{expert}-noise expert. WHAT LANDS IT: download_wan22_weights stages the "
+                f"experts under their Comfy-Org names (wan2.2_<task>_{expert}_noise_14B_fp16"
+                f".safetensors); declare that id."
+            )
+
     from signet_trainer.modal.app import MUSUBI_TUNER_COMMIT_SHA  # noqa: PLC0415
 
     if not MUSUBI_TUNER_COMMIT_SHA:
@@ -1286,6 +1331,13 @@ def _wan_train_params(cfg: object) -> dict[str, object] | None:
         "output_dir": cfg.output_dir,
         "output_name": Path(cfg.output_dir).name,
         "seed": cfg.seed,
+        # Wan 2.2 (all four read off the validated config; the stage re-asserts them because
+        # it cannot re-parse the config in-container). Under 2.1 expert is None and
+        # blocks_to_swap is inert (musubi's --blocks_to_swap is only emitted on the 2.2 argv).
+        "generation": cfg.model.wan_generation,
+        "task": cfg.model.wan_task,
+        "expert": cfg.model.wan_expert,
+        "blocks_to_swap": int(cfg.offload.blocks_to_swap),
     }
 
 
@@ -2212,7 +2264,10 @@ def main(config: str, approve: bool = False, mode: str = "train") -> None:
         wan_train_timeout_s = int(cfg.modal.est_hours * cfg.modal.timeout_margin * 3600)
         print(
             "[signet-entrypoint] APPROVED — config valid, dry-run passed, cost within guardrail. "
-            "Dispatching wan_train.spawn() (gated, family: wan); ONE stage running musubi's three "
+            f"Dispatching wan_train.spawn() (gated, family: wan, generation "
+            f"{cfg.model.wan_generation}"
+            f"{', expert ' + str(cfg.model.wan_expert) if cfg.model.wan_expert else ''}); "
+            "ONE stage running musubi's three "
             "passes in order — wan_cache_latents.py, wan_cache_text_encoder_outputs.py, then "
             "accelerate launch wan_train_network.py — each with check=True, unlike the "
             "transcription (train_kohya.py never inspects a return code, so a failed cache pass "

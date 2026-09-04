@@ -37,8 +37,9 @@ between rounds" a structural property of this stage instead of a discipline.
 
 ⚠ ``discrete_flow_shift = 7.0`` is a REAL, REQUIRED parameter of this family and is why this module
 carries the ``wan_`` filename prefix: ``tests/test_no_wan_params.py`` was rescoped by FAMILY on
-2026-08-09 so that a family-prefixed module may say ``shift`` but may only pin ITS OWN value (7.0 for
-``wan_``, never Wan's 4.0 in a Qwen sampler, never a stray default). The prefix is what puts this
+2026-08-09 so that a family-prefixed module may say ``shift`` but may only pin ITS OWN value(s) (7.0 for
+``wan_``'s Wan 2.1 recipe and 5.0 for its Wan 2.2 recipe, never Wan's 4.0 in a Qwen sampler,
+never a stray default). The prefix is what puts this
 file under that stricter value-level rule instead of outside every rule.
 """
 
@@ -48,13 +49,25 @@ from dataclasses import dataclass
 from typing import Mapping, Sequence
 
 __all__ = [
+    "WAN22_BOUNDARIES",
+    "WAN22_COMPONENT_CONFIG_FIELDS",
+    "WAN22_EXPERTS",
+    "WAN22_MUSUBI_RECIPE",
+    "WAN22_TASKS",
     "WAN_CACHE_LATENTS_SCRIPT",
     "WAN_CACHE_TEXT_ENCODER_SCRIPT",
     "WAN_COMPONENT_CONFIG_FIELDS",
     "WAN_MUSUBI_RECIPE",
     "WAN_TRAIN_NETWORK_SCRIPT",
+    "Wan22ExpertRecipe",
+    "Wan22MusubiRecipe",
     "WanComponents",
     "WanMusubiRecipe",
+    "wan22_cache_latents_argv",
+    "wan22_cache_text_encoder_argv",
+    "wan22_resolve_component_ids",
+    "wan22_stage_argv",
+    "wan22_train_network_argv",
     "wan_cache_latents_argv",
     "wan_cache_text_encoder_argv",
     "wan_clips_per_media",
@@ -90,8 +103,9 @@ class WanMusubiRecipe:
     network_module: str = "networks.lora_wan"
     network_dim: int = 32
     #: ``--discrete_flow_shift``. The static flow shift for this family. See the ⚠ note in the module
-    #: docstring: 7.0 is Wan's own value and the ONLY literal ``tests/test_no_wan_params.py`` admits
-    #: from a ``wan_``-prefixed module.
+    #: docstring: 7.0 is Wan 2.1's own value and one of exactly TWO literals
+    #: ``tests/test_no_wan_params.py`` admits from a ``wan_``-prefixed module (the other is the
+    #: Wan 2.2 recipe's 5.0).
     discrete_flow_shift: float = 7.0
     #: ``--learning_rate`` — a STRING, not a float, because argv is strings and ``str(2e-4)`` is
     #: ``'0.0002'``. Both parse the same; keeping the source spelling keeps a rendered command line
@@ -113,13 +127,138 @@ class WanMusubiRecipe:
     num_cpu_threads_per_process: int = 1
 
 
-#: THE recipe. One instance, read from both sides of the dispatch.
+#: THE Wan 2.1 recipe. One instance, read from both sides of the dispatch.
 WAN_MUSUBI_RECIPE = WanMusubiRecipe()
+
+
+# --------------------------------------------------------------------------------------------------
+# Wan 2.2 A14B (mixture of two experts) — the SECOND locked recipe, transcribed from lora-gym
+# ``templates/modal/train_wan22_i2v.py`` (copied to ``docs/source-methods/lora-gym-wan22/``,
+# ORACLE_COMMIT.txt beside it) exactly as ``WanMusubiRecipe`` was transcribed from train_kohya.py.
+#
+# The Wan 2.2 method trains ONE LoRA PER EXPERT: the same musubi entry points, the same dataset
+# TOML, but ``--dit`` names one expert's checkpoint and ``--min_timestep/--max_timestep`` restrict
+# training to that expert's side of the hand-off boundary. A concept is therefore two runs
+# (``wan_expert: high`` then ``wan_expert: low``) producing two adapters, loaded one per expert at
+# inference. There is NO open-CLIP branch in Wan 2.2 A14B, so ``WanComponents.clip`` is ``None``
+# and the cache pass carries no ``--clip``.
+# --------------------------------------------------------------------------------------------------
+
+#: ``--task`` per training mode. The SAME expert checkpoint is trained under either; what differs
+#: is the conditioning the latent cache writes (``--i2v``, lora-gym:397) and the boundary below.
+WAN22_TASKS: dict[str, str] = {"t2v": "t2v-A14B", "i2v": "i2v-A14B"}
+
+#: The timestep at which Wan 2.2 hands off from the high-noise expert to the low-noise expert, per
+#: task. lora-gym:404 — "I2V boundary: 900"; its T2V sibling template uses 875. The HIGH expert
+#: trains on ``[boundary, 1000]``, the LOW expert on ``[0, boundary]``.
+WAN22_BOUNDARIES: dict[str, int] = {"t2v": 875, "i2v": 900}
+
+#: The two experts, by the names lora-gym and the Comfy-Org checkpoints both use.
+WAN22_EXPERTS: tuple[str, ...] = ("high", "low")
+
+
+@dataclass(frozen=True)
+class Wan22ExpertRecipe:
+    """One expert's hyperparameters — lora-gym ``EXPERT_CONFIG[<expert>]`` (lines 70-85).
+
+    STRINGS, not numbers, for the reason ``WanMusubiRecipe.learning_rate`` is a string: argv are
+    strings and keeping the source spelling keeps a rendered command line diffable against the
+    transcription it came from (``str(1e-4)`` is ``'0.0001'``; the oracle writes ``"1e-4"``).
+    """
+
+    learning_rate: str
+    network_dim: str
+    network_alpha: str
+    max_train_epochs: str
+    save_every_n_epochs: str
+
+
+@dataclass(frozen=True)
+class Wan22MusubiRecipe:
+    """The LOCKED Wan 2.2 A14B two-expert LoRA recipe, transcribed from lora-gym lines 60-85 and
+    397-421. Frozen and module-level for the reason ``WanMusubiRecipe`` is: ONE declaration read
+    by the entrypoint (to print what the run will do) and by the container (to build the argv).
+
+    ⚠ ``discrete_flow_shift`` is ``"5.0"`` here where the 2.1 recipe pins ``7.0`` — lora-gym's
+    "I2V standard" (line 68). ``tests/test_no_wan_params.py`` admits exactly the set ``{7.0, 5.0}``
+    from ``wan_``-prefixed modules, one value per recipe; any third literal is a surprise.
+    """
+
+    network_module: str = "networks.lora_wan"
+    discrete_flow_shift: str = "5.0"
+    timestep_sampling: str = "shift"
+    #: ``--preserve_distribution_shape`` — keeps musubi's timestep distribution shaped as it would
+    #: be over the full range even though ``--min/--max_timestep`` clip it to one expert's window.
+    preserve_distribution_shape: bool = True
+    optimizer_type: str = "adamw8bit"
+    optimizer_args: str = "weight_decay=0.01"
+    lr_scheduler: str = "polynomial"
+    lr_scheduler_power: str = "2"
+    lr_scheduler_min_lr_ratio: str = "0.01"
+    #: fp16 in BOTH positions (``accelerate launch`` and the script), as the oracle has it and as
+    #: the 2.1 recipe's bf16 note explains: dropping either changes what runs.
+    mixed_precision: str = "fp16"
+    text_encoder_cache_batch_size: int = 16
+    num_cpu_threads_per_process: int = 1
+    max_data_loader_n_workers: int = 2
+    high: Wan22ExpertRecipe = Wan22ExpertRecipe(
+        learning_rate="1e-4", network_dim="8", network_alpha="8",
+        max_train_epochs="50", save_every_n_epochs="5",
+    )
+    low: Wan22ExpertRecipe = Wan22ExpertRecipe(
+        learning_rate="8e-5", network_dim="42", network_alpha="42",
+        max_train_epochs="50", save_every_n_epochs="5",
+    )
+
+    def task(self, mode: str) -> str:
+        """``--task`` for ``mode`` (``t2v`` / ``i2v``); an unknown mode is refused, never guessed."""
+        if mode not in WAN22_TASKS:
+            raise ValueError(
+                f"Wan22MusubiRecipe.task: unknown task mode {mode!r}; legal: {sorted(WAN22_TASKS)}"
+            )
+        return WAN22_TASKS[mode]
+
+    def boundary(self, mode: str) -> int:
+        """The expert hand-off timestep for ``mode``."""
+        if mode not in WAN22_BOUNDARIES:
+            raise ValueError(
+                f"Wan22MusubiRecipe.boundary: unknown task mode {mode!r}; legal: "
+                f"{sorted(WAN22_BOUNDARIES)}"
+            )
+        return WAN22_BOUNDARIES[mode]
+
+    def window(self, mode: str, expert: str) -> tuple[int, int]:
+        """``(min_timestep, max_timestep)`` for ``expert`` under ``mode`` (lora-gym:405)."""
+        boundary = self.boundary(mode)
+        if expert == "high":
+            return (boundary, 1000)
+        if expert == "low":
+            return (0, boundary)
+        raise ValueError(
+            f"Wan22MusubiRecipe.window: unknown expert {expert!r}; legal: {list(WAN22_EXPERTS)}"
+        )
+
+    def expert(self, name: str) -> Wan22ExpertRecipe:
+        """The per-expert hyperparameters for ``name``."""
+        if name == "high":
+            return self.high
+        if name == "low":
+            return self.low
+        raise ValueError(
+            f"Wan22MusubiRecipe.expert: unknown expert {name!r}; legal: {list(WAN22_EXPERTS)}"
+        )
+
+
+#: THE Wan 2.2 recipe. One instance, read from both sides of the dispatch.
+WAN22_MUSUBI_RECIPE = Wan22MusubiRecipe()
 
 
 @dataclass(frozen=True)
 class WanComponents:
-    """The four Wan 2.1 weight components, as ids RELATIVE to the weights Volume mount.
+    """The Wan weight components, as ids RELATIVE to the weights Volume mount.
+
+    Four under Wan 2.1; THREE under Wan 2.2 A14B, whose experts have no open-CLIP branch —
+    ``clip`` is ``None`` there and no argv builder for that generation reads it.
 
     Ids, never absolute paths: the mount point is a CONTAINER fact (``modal/app.WEIGHTS_DIR``) and
     the ids are a CONFIG fact, so the container composes ``WEIGHTS_DIR / id`` and the local side
@@ -135,7 +274,7 @@ class WanComponents:
     dit: str
     vae: str
     t5: str
-    clip: str
+    clip: str | None
 
 
 #: Which ``model:`` field carries each component, named ONCE so the entrypoint's gap check and the
@@ -379,6 +518,254 @@ def wan_stage_argv(
                 output_dir=output_dir,
                 output_name=output_name,
                 seed=seed,
+                recipe=recipe,
+            ),
+        ),
+    )
+
+
+# --------------------------------------------------------------------------------------------------
+# Wan 2.2 — the three subprocess invocations, transcribed from lora-gym:396-421
+# --------------------------------------------------------------------------------------------------
+
+#: Which ``model:`` field carries each Wan 2.2 component. THREE, not four: Wan 2.2 A14B has no
+#: open-CLIP branch, so ``clip_id`` is not merely absent from this table — a SET ``clip_id`` is
+#: refused by :func:`wan22_resolve_component_ids`, mirroring how the 2.1 resolver refuses its absence.
+WAN22_COMPONENT_CONFIG_FIELDS: dict[str, str] = {
+    "dit": "model_id",
+    "vae": "vae_id",
+    "t5": "text_encoder_id",
+}
+
+
+def wan22_resolve_component_ids(
+    model_cfg: object, *, schema_defaults: Mapping[str, object] | None = None
+) -> WanComponents:
+    """Read the three Wan 2.2 component ids off a ``model:`` block; ``clip`` is ``None``.
+
+    Same contract as :func:`wan_resolve_component_ids` (``getattr`` with a default, so the module
+    stays pydantic-free; ``schema_defaults`` closes the inherited-LTX-default hole — see that
+    function's docstring, every word of which applies here), with two differences that ARE the
+    Wan 2.2 method:
+
+      * ``model.model_id`` names ONE EXPERT's DiT (``wan2.2_i2v_high_noise_14B_fp16.safetensors``
+        or ``..._low_...``). Which expert is a separate declared fact (``model.wan_expert``), checked
+        against the filename by the entrypoint's gap check — this resolver only reads ids;
+      * ``model.clip_id`` must be UNSET. lora-gym's cache pass (line 397) carries no ``--clip`` and
+        the A14B checkpoints have no encoder for it to feed; a set value here would be a config
+        asserting a component no part of the run reads (lean field-split), so it is refused by name.
+
+    Raises:
+        NotImplementedError: until all three ids resolve to DECLARED values and ``clip_id`` is unset.
+    """
+    defaults: Mapping[str, object] = schema_defaults or {}
+    resolved: dict[str, str] = {}
+    absent: list[str] = []
+    inherited: list[str] = []
+    for component, field_name in WAN22_COMPONENT_CONFIG_FIELDS.items():
+        value = getattr(model_cfg, field_name, None)
+        if not value:
+            absent.append(f"{component} (model.{field_name})")
+        elif field_name in defaults and value == defaults[field_name]:
+            inherited.append(
+                f"{component} (model.{field_name} is still its schema default {value!r})"
+            )
+        else:
+            resolved[component] = str(value)
+    clip = getattr(model_cfg, "clip_id", None)
+    if not absent and not inherited and not clip:
+        return WanComponents(clip=None, **resolved)
+    problems: list[str] = []
+    if absent or inherited:
+        problems.append(
+            f"{len(absent)} absent {absent}, {len(inherited)} INHERITED FROM THE LTX DEFAULT "
+            f"{inherited} (an inherited value is refused as firmly as a missing one: "
+            f"model.text_encoder_id defaults to LTX's Gemma encoder and musubi expects a umT5 .pth)"
+        )
+    if clip:
+        problems.append(
+            f"model.clip_id is SET ({clip!r}) but Wan 2.2 A14B has no open-CLIP branch: neither "
+            f"wan_cache_latents.py nor wan_train_network.py receives --clip under generation 2.2 "
+            f"(lora-gym train_wan22_i2v.py:397,405-421), so the value would describe a component no "
+            f"part of the run reads. Remove clip_id"
+        )
+    raise NotImplementedError(
+        "wan22_resolve_component_ids: the Wan 2.2 weight components are not resolvable from this "
+        "model: block — " + "; ".join(problems) + ". "
+        "WHAT LANDS IT: run modal/fns.download_wan22_weights (task i2v or t2v) to stage the two "
+        "experts + VAE + umT5 into the weights Volume, then declare the paths it prints — "
+        "model_id: wan2.2/wan2.2_i2v_high_noise_14B_fp16.safetensors (or _low_ for wan_expert: "
+        "low), vae_id: wan2.2/wan_2.1_vae.safetensors, "
+        "text_encoder_id: wan2.2/models_t5_umt5-xxl-enc-bf16.pth — and NO clip_id."
+    )
+
+
+def wan22_cache_latents_argv(*, dataset_config: str, vae: str, i2v: bool) -> list[str]:
+    """Stage 1 of 3 — ``wan_cache_latents.py`` (lora-gym:396-397), verbatim.
+
+    No ``--clip``: the A14B family has no open-CLIP branch. ``--i2v`` when the task is i2v — it
+    makes the cache pass write the first-frame conditioning latents the I2V DiT trains against;
+    without it an i2v-A14B run trains on caches shaped for t2v.
+    """
+    argv = [
+        "python",
+        WAN_CACHE_LATENTS_SCRIPT,
+        "--dataset_config", dataset_config,
+        "--vae", vae,
+        "--vae_cache_cpu",
+    ]
+    if i2v:
+        argv.append("--i2v")
+    return argv
+
+
+def wan22_cache_text_encoder_argv(
+    *, dataset_config: str, t5: str, recipe: Wan22MusubiRecipe = WAN22_MUSUBI_RECIPE
+) -> list[str]:
+    """Stage 2 of 3 — ``wan_cache_text_encoder_outputs.py`` (lora-gym:400-401), verbatim.
+
+    Identical in shape to the 2.1 pass (umT5 is shared across the generations); a separate
+    function so the 2.2 path reads only its own recipe. The caption-granularity trap documented on
+    :func:`wan_cache_text_encoder_argv` applies unchanged.
+    """
+    return [
+        "python",
+        WAN_CACHE_TEXT_ENCODER_SCRIPT,
+        "--dataset_config", dataset_config,
+        "--t5", t5,
+        "--batch_size", str(recipe.text_encoder_cache_batch_size),
+        "--fp8_t5",
+    ]
+
+
+def wan22_train_network_argv(
+    *,
+    dataset_config: str,
+    components: WanComponents,
+    task_mode: str,
+    expert: str,
+    output_dir: str,
+    output_name: str,
+    seed: int,
+    blocks_to_swap: int = 0,
+    recipe: Wan22MusubiRecipe = WAN22_MUSUBI_RECIPE,
+) -> list[str]:
+    """Stage 3 of 3 — ``accelerate launch wan_train_network.py`` (lora-gym:405-421).
+
+    Transcribed flag for flag, in the oracle's order. Parameterised only where signet differs, each
+    for a stated reason: the three component paths and the dataset TOML (resolved from Volumes);
+    ``task_mode``/``expert`` (the oracle fixes i2v and takes the expert from its CLI — here both
+    are declared config fields, ``model.wan_task`` / ``model.wan_expert``); output dir/name (keyed
+    on ``cfg.output_dir``); the seed (``cfg.seed``; the oracle's literal ``"42"``).
+
+    ONE ADDITION, appended AFTER the transcription so the oracle's span stays contiguous and
+    diffable: ``--blocks_to_swap N`` when ``N > 0``. This is musubi's OWN offloader — the reference
+    implementation flimmer's hook-based one never validated against — driven by
+    ``offload.blocks_to_swap``, which is inert everywhere else in signet. ``0`` emits nothing, so a
+    default config renders the oracle's argv exactly.
+
+    ⛔ NOT TRANSCRIBED, ON PURPOSE: the oracle's ``--network_weights`` warm start. lora-gym globs
+    the newest ``*.safetensors`` in ``/outputs/resume_checkpoints/`` and resumes from it
+    unconditionally (train_wan22_i2v.py:322-328, 423-424). On the shared volume that file was a
+    rank-42 adapter from another concept (2026-09-04): the rank-8 HIGH run died on a state_dict
+    size mismatch and the rank-42 LOW run loaded it silently. A warm start is a declared config
+    input or nothing; this argv never carries one.
+
+    ``--mixed_precision fp16`` appears twice (launcher + script), as in the 2.1 recipe.
+    ``--log_with tensorboard --logging_dir <out>/logs`` is carried because the oracle carries it;
+    ``tensorboard`` is in musubi's DEV dependency group, not its runtime deps, so the musubi image
+    installs it explicitly (modal/app.py).
+    """
+    per_expert = recipe.expert(expert)
+    min_ts, max_ts = recipe.window(task_mode, expert)
+    argv = [
+        "accelerate", "launch",
+        "--num_cpu_threads_per_process", str(recipe.num_cpu_threads_per_process),
+        "--mixed_precision", recipe.mixed_precision,
+        WAN_TRAIN_NETWORK_SCRIPT,
+        "--task", recipe.task(task_mode),
+        "--dit", components.dit,
+        "--vae", components.vae,
+        "--t5", components.t5,
+        "--dataset_config", dataset_config,
+        "--sdpa",
+        "--mixed_precision", recipe.mixed_precision,
+        "--fp8_base",
+        "--fp8_scaled",
+        "--vae_cache_cpu",
+        "--min_timestep", str(min_ts),
+        "--max_timestep", str(max_ts),
+    ]
+    if recipe.preserve_distribution_shape:
+        argv.append("--preserve_distribution_shape")
+    argv += [
+        "--optimizer_type", recipe.optimizer_type,
+        "--optimizer_args", recipe.optimizer_args,
+        "--learning_rate", per_expert.learning_rate,
+        "--lr_scheduler", recipe.lr_scheduler,
+        "--lr_scheduler_min_lr_ratio", recipe.lr_scheduler_min_lr_ratio,
+        "--lr_scheduler_power", recipe.lr_scheduler_power,
+        "--gradient_checkpointing",
+        "--max_data_loader_n_workers", str(recipe.max_data_loader_n_workers),
+        "--persistent_data_loader_workers",
+        "--network_module", recipe.network_module,
+        "--network_dim", per_expert.network_dim,
+        "--network_alpha", per_expert.network_alpha,
+        "--timestep_sampling", recipe.timestep_sampling,
+        "--discrete_flow_shift", recipe.discrete_flow_shift,
+        "--max_train_epochs", per_expert.max_train_epochs,
+        "--save_every_n_epochs", per_expert.save_every_n_epochs,
+        "--seed", str(seed),
+        "--output_dir", output_dir,
+        "--output_name", output_name,
+        "--log_with", "tensorboard",
+        "--logging_dir", f"{output_dir}/logs",
+    ]
+    if blocks_to_swap > 0:
+        argv += ["--blocks_to_swap", str(blocks_to_swap)]
+    return argv
+
+
+def wan22_stage_argv(
+    *,
+    dataset_config: str,
+    components: WanComponents,
+    task_mode: str,
+    expert: str,
+    output_dir: str,
+    output_name: str,
+    seed: int,
+    blocks_to_swap: int = 0,
+    recipe: Wan22MusubiRecipe = WAN22_MUSUBI_RECIPE,
+) -> tuple[tuple[str, list[str]], ...]:
+    """The three Wan 2.2 stages, IN ORDER, as ``(label, argv)`` pairs — the ``wan_stage_argv``
+    contract (same labels, same count, same order) so the Modal stage iterates either generation
+    through one loop and one set of commit points.
+    """
+    return (
+        (
+            "cache_latents",
+            wan22_cache_latents_argv(
+                dataset_config=dataset_config, vae=components.vae, i2v=(task_mode == "i2v")
+            ),
+        ),
+        (
+            "cache_text_encoder_outputs",
+            wan22_cache_text_encoder_argv(
+                dataset_config=dataset_config, t5=components.t5, recipe=recipe
+            ),
+        ),
+        (
+            "train_network",
+            wan22_train_network_argv(
+                dataset_config=dataset_config,
+                components=components,
+                task_mode=task_mode,
+                expert=expert,
+                output_dir=output_dir,
+                output_name=output_name,
+                seed=seed,
+                blocks_to_swap=blocks_to_swap,
                 recipe=recipe,
             ),
         ),

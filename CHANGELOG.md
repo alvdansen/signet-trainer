@@ -4,6 +4,26 @@ All notable changes to signet-trainer are recorded here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this project does **not** follow semantic
 versioning during beta — the config schema and CLI surface may change in any release.
 
+## [Unreleased]
+
+### Added
+
+- **Wan 2.2 A14B (mixture of two experts) on the musubi engine** — `model.wan_generation: "2.2"`
+  with `wan_task` (`t2v` / `i2v`) and `wan_expert` (`high` / `low`). A concept is trained as TWO
+  runs, one LoRA per expert, each restricted to its side of the timestep boundary (875 t2v /
+  900 i2v) with `--preserve_distribution_shape`; the recipe (`runners/wan_musubi.WAN22_MUSUBI_RECIPE`)
+  is transcribed flag-for-flag from lora-gym's `templates/modal/train_wan22_i2v.py` (copied to
+  `docs/source-methods/lora-gym-wan22/`, diffed by `tests/test_wan22_musubi_stage.py`): fp16,
+  fp8 base, polynomial schedule, adamw8bit, flow shift 5.0, high = dim 8 / lr 1e-4, low = dim 42 /
+  lr 8e-5, 50 epochs. `clip_id` is refused under 2.2 (no open-CLIP branch); the declared expert
+  must match the DiT filename (`_wan_config_gaps`); `offload.blocks_to_swap` is passed straight
+  to musubi's own `--blocks_to_swap` on this path — the one place in signet the field does
+  something. `modal/fns.download_wan22_weights(task)` stages the two experts + VAE + umT5.
+  Example config: `configs/wan22_bruno_i2v_high.example.yaml` (the low sibling is three
+  substitutions away). Every existing Wan 2.1 config is byte-identical in behaviour.
+- `wan_musubi_image` installs `tensorboard` (the 2.2 recipe carries `--log_with tensorboard`;
+  at the pinned musubi SHA it is a dev-group dependency only).
+
 ## [0.1.0b1] — 2026-08-07
 
 First beta cut (published private, now public). Published with fresh history; the full development record is retained
