@@ -44,6 +44,8 @@ _SOURCES_OPT_IN = {
     "wan21_kaboom.example.yaml",
     # Wan 2.2 A14B on musubi (2026-09-04) — sources are the dataset TOML there too.
     "wan22_bruno_i2v_high.example.yaml",
+    # its live twin (session ledger/cap keys): the Step 1 definition-of-done run, 2026-09-04
+    "bruno_wan22_i2v_high.yaml",
     # The oracle-run record (2026-08-21): the smoke copy that produced the wan reference artifact
     # (first live dispatch, 16 epochs, wan_reference/wan21_kaboom.safetensors). Deliberately kept
     # in configs/ as the reproducibility record; sole delta from the example is modal caps.
@@ -70,6 +72,8 @@ _WAN_SOURCES = {
     # generation 2.2 (A14B, one LoRA per expert) on the musubi engine — image-only source, the
     # Bruno Stage 0 shape. The low-expert sibling is derived in tests, not shipped as a file.
     "wan22_bruno_i2v_high.example.yaml",
+    # its live twin (session ledger/cap keys): the Step 1 definition-of-done run, 2026-09-04
+    "bruno_wan22_i2v_high.yaml",
 }
 
 
