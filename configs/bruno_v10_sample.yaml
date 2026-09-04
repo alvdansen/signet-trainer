@@ -104,7 +104,11 @@ modal:
   # honest than a server-side retry.
   #   ceiling = $1.64/hr x 0.6h x 1.5 margin x 1 life = $1.48
   # 4 cells (base + 1 member) x 2 prompts at 1536 / 50 steps, plus a cold weights load.
-  est_hours: 1.2   # 6 prompts x 11 columns = 66 cells at 1344^2 / 50 steps + cold load
+  # MEASURED 2026-09-04 (fc-01M1NXRHQFT0QNTJDBKPQ2YT1Y): 46 cells in 6479 s incl. cold load = ~2.3 min/cell at
+  # 1344^2 / 50 steps; the declared 1.2 h (x1.5 margin = 1.8 h container timeout) covered 46 of 66 cells and the
+  # container timed out cleanly. A full 66-cell band needs est_hours 2.8. THIS re-dispatch is a RESUME: 20 cells
+  # skip-if-exists -> 20 x 2.3 min + ~8 min load = 0.9 h; est_hours 1.0 -> ceiling 1.64 x 1.0 x 1.5 = $2.46.
+  est_hours: 1.0
   cost_guardrail_usd: 5.0
   # Ledger reads $261.99 booked after the four training stages (ceilings, not spend). The four
   # band renders add $1.48 each -> $267.91, inside the $270 chain cap; nothing is raised here.
@@ -127,6 +131,7 @@ modal:
   # the dispatch was not gated on it). Cancelled; $2.95 booked for nothing (~$0.20 real). Ceilings:
   #     booked incl. the dead band dispatch   $587.55
   #     + this re-dispatch                    $590.50
+  #     + the resume after the container timeout $592.96   (fits; no resize)
   session_cap_usd: 595.0
   # Renders are dispatched DETACHED; the local watch is informational only, so it is short -
   # four sequential dispatches at the 300 s default would spend 20 min just waiting to return.
