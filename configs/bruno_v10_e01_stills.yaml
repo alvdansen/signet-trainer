@@ -1,0 +1,132 @@
+# Bruno v10 — E01 stills: first-frame and last-frame candidates + identity references for the video models.
+#
+# One shot of the pilot episode ("The paper avalanche", Davide's brief): Bruno looks at the buried desk for three
+# seconds, then moves one folder two centimetres. 9:16. Four first-frame candidates (beat 05), three last-frame
+# candidates (beat 06), three identity references (close-up, three-quarter, full body). Adapter @2250 on 2512,
+# 2512 recipe. The base row is the arm's contract (adapter off); it is not used downstream.
+#
+output_dir: bruno_v10               # the v10 run's checkpoints live under CHECKPOINTS_DIR/bruno_v10
+
+training_dims: [1056, 1888, 1]   # 9:16 for the vertical episode; both /32; 1.99 MP ~ 1.1x the trained 1344^2 area
+                                 # every cell shares it, so the base-vs-adapter read is clean.
+
+data:
+  # Unused by the sample arm (no batches are drawn) but the schema is one object for all modes.
+  preprocessed_data_root: /dataset/.precomputed_bruno_v10
+  metadata_path: /dataset/bruno_v10/metadata.jsonl
+  num_dataloader_workers: 2
+  batch_size: 1
+  resolution_buckets:
+    - 1056x1888x1
+
+lora:
+  # MUST match the checkpoints being loaded. Stage 1 trained 16/16; a mismatched rank would fail
+  # the adapter load rather than render quietly wrong, but stating it here keeps that guarantee
+  # in the config rather than in a memory of what stage 1 did.
+  rank: 16
+  alpha: 16
+  dropout: 0.0
+
+training:
+  # Not a training run. These fields are schema-required; the sample arm reads none of them except
+  # mixed_precision (which selects the render dtype) and seed.
+  max_steps: 1000
+  learning_rate: 5.0e-5
+  weight_decay: 0.01
+  optimizer: adamw8bit
+  betas: [0.9, 0.999]
+  eps: 1.0e-8
+  max_grad_norm: 1.0
+  gradient_accumulation_steps: 1
+  scheduler: constant
+  warmup_steps: 0
+  checkpoint_every: 250
+  mixed_precision: bf16
+  gradient_checkpointing: true
+  seed: 42
+
+model:
+  family: qwen_image
+  pipeline_root_id: qwen-image-2512
+  model_id: qwen-image-2512/transformer
+  text_encoder_id: qwen-image-2512/text_encoder
+  vae_id: qwen-image-2512/vae
+
+qwen_image:
+  prompt_tokens_estimate: 256
+  caption_dropout_rate: 0.1
+  max_packed_rows: 0
+  # THE BAND. Directory names exactly as they sit under CHECKPOINTS_DIR/<output_dir>, confirmed by
+  # `modal volume ls signe-trainer-checkpoints outputs`. Every 250 steps, so convergence is read
+  # from four points plus base rather than from a single endpoint — the shape that answered the
+  # last question (v7-vs-v8) instead of leaving it to argument.
+  render_output_dir: bruno_v10_e01   # keeps these cells apart from the band
+  render_checkpoint_band:
+    - checkpoint-step-02250-loss-0.0217
+
+validation:
+  frame_count: 1
+  seed: 42                       # identical to every earlier grid
+  guidance_scale: 4.0            # true_cfg_scale — Qwen-Image-2512's card value
+  num_inference_steps: 50        # the card's count; this render IS read for final quality
+  negative_prompt: "low resolution, low quality, deformed limbs, deformed fingers, oversaturated, waxy skin, no facial detail, over-smoothed, AI-generated look, chaotic composition, blurry distorted text"
+  # ^ English rendering of the 2512 card's negative (低分辨率，低画质，肢体畸形，手指畸形，画面过饱和，
+  #   蜡像感，人脸无细节，过度光滑，画面具有AI感。构图混乱。文字模糊，扭曲。). No positive suffix is
+  #   appended anywhere in the qwen_image arm.
+  # Held-out prompts: not in the training captions, and deliberately two different failure
+  # surfaces — harsh directional light on skin (where the plastic reads worst) and a flat studio
+  # backdrop (where identity and the costume binding read cleanest).
+  prompts:
+    - "Bruno Ferracci, chest-up, frontal, looking down at the desk in front of him, eye-level camera, deadpan, perfectly still, arms at his sides. He wears an orange hard hat with a white b logo, an orange hi-vis vest with grey reflective stripes over a blue chambray work shirt. Cramped site office interior, a desk buried under stacked folders, delivery notes and photocopies filling the lower third of the frame. Flat fluorescent light from above. Sharp focus."
+    - "Bruno Ferracci, waist-up, three-quarter, looking down at the buried desk, eye-level camera, deadpan, unimpressed, hands at his sides. He wears an orange hard hat with a white b logo, an orange hi-vis vest with grey reflective stripes over a blue chambray work shirt. Cramped site office trailer, stacked folders and loose delivery notes covering the desk, a window with blinds behind him. Flat fluorescent light from above with soft window light from the left. Sharp focus."
+    - "Bruno Ferracci, chest-up, high camera looking down, frontal, eyes lowered to the paper pile below the frame, deadpan, mouth closed, motionless. He wears an orange hard hat with a white b logo, an orange hi-vis vest with grey reflective stripes over a blue chambray work shirt. Site office interior with a corkboard of pinned notices behind him, the top of a paper mountain just entering the bottom of the frame. Flat fluorescent light from above. Sharp focus."
+    - "Bruno Ferracci, head-and-shoulders, frontal, eye-level camera, looking down and to the viewer's right at the desk, deadpan with the faintest trace of amusement, still. He wears an orange hard hat with a white b logo, an orange hi-vis vest with grey reflective stripes over a blue chambray work shirt. Cramped site office, out-of-focus stacks of folders in the foreground. Flat fluorescent light from above. Shallow depth of field, background blurred."
+    - "Bruno Ferracci, waist-up, nudging one folder sideways with his right hand, three-quarter angle, eye-level camera, looking down at his hand, calm and amused, closed-mouth half smile. He wears an orange hard hat with a white b logo, an orange hi-vis vest with grey reflective stripes over a blue chambray work shirt. Cramped site office, a desk buried under stacked folders and delivery notes. Flat fluorescent light from above. Sharp focus."
+    - "Bruno Ferracci, chest-up, looking up into the lens after the gesture, frontal, eye-level camera, calm, closed-mouth half smile, his right hand still resting on a folder at the bottom of the frame. He wears an orange hard hat with a white b logo, an orange hi-vis vest with grey reflective stripes over a blue chambray work shirt. Cramped site office interior, stacked folders in the lower third of the frame. Flat fluorescent light from above. Sharp focus."
+    - "Bruno Ferracci, waist-up, leaning slightly forward over the folders, frontal, eye-level camera, looking down, calm and amused, his right hand on one folder among the stacks, moving it a couple of centimetres to the side. He wears an orange hard hat with a white b logo, an orange hi-vis vest with grey reflective stripes over a blue chambray work shirt. Cramped site office trailer, paperwork covering the desk, a window with blinds behind him. Flat fluorescent light with soft window light from the left. Sharp focus."
+    - "Bruno Ferracci, tight close-up, face filling the frame, frontal, eye-level camera, looking into the lens, neutral, still. He wears an orange hard hat with a white b logo, an orange hi-vis vest with grey reflective stripes over a blue chambray work shirt. Plain grey seamless studio backdrop. Even soft frontal studio lighting with no visible shadows. Sharp focus."
+    - "Bruno Ferracci, chest-up, three-quarter angle with the head turned to his right, studio, eye-level camera, looking into the lens, neutral, still. He wears an orange hard hat with a white b logo, an orange hi-vis vest with grey reflective stripes over a blue chambray work shirt. Plain grey seamless studio backdrop. Soft directional key light from the left. Sharp focus."
+    - "Bruno Ferracci, full body, in the doorway of a site office trailer, frontal, eye-level camera, looking into the lens, neutral, arms at his sides. He wears an orange hard hat with a white b logo, an orange hi-vis vest with grey reflective stripes over a blue chambray work shirt, navy work trousers and work boots. Site office trailer doorway, stacked folders visible on the desk inside. Overcast daylight, soft and directionless. Sharp focus."
+
+modal:
+  hourly_rate_usd: 1.64          # [ASSUMED] A100-80GB $/hr — modal/cost.py's own annotation
+  # SAMPLE ARM CARRIES ZERO RETRIES, so the gate prices ONE container life, not eleven: a render
+  # resumes by skipping files that already exist, which makes a re-dispatch cheaper and more
+  # honest than a server-side retry.
+  #   ceiling = $1.64/hr x 0.6h x 1.5 margin x 1 life = $1.48
+  # 4 cells (base + 1 member) x 2 prompts at 1536 / 50 steps, plus a cold weights load.
+  # MEASURED 2026-09-04 (fc-01M1NXRHQFT0QNTJDBKPQ2YT1Y): 46 cells in 6479 s incl. cold load = ~2.3 min/cell at
+  # 1344^2 / 50 steps; the declared 1.2 h (x1.5 margin = 1.8 h container timeout) covered 46 of 66 cells and the
+  # container timed out cleanly. A full 66-cell band needs est_hours 2.8. THIS re-dispatch is a RESUME: 20 cells
+  # skip-if-exists -> 20 x 2.3 min + ~8 min load = 0.9 h; est_hours 1.0 -> ceiling 1.64 x 1.0 x 1.5 = $2.46.
+  est_hours: 1.2   # 10 prompts x (base + 1) = 20 cells at ~1.99 MP / 50 steps (~2.5 min each) + cold load
+  cost_guardrail_usd: 5.0
+  # Ledger reads $261.99 booked after the four training stages (ceilings, not spend). The four
+  # band renders add $1.48 each -> $267.91, inside the $270 chain cap; nothing is raised here.
+  # RESIZED 2026-09-02 for MY defect, recorded rather than absorbed: the first four render
+  # dispatches passed release=True with a caller-supplied model to the arch gate, and every
+  # container died on the gate's ValueError - after the weights loaded and after each $1.48
+  # ceiling was booked. Four bookings, zero cells. Re-dispatch is four more bookings:
+  #     booked after the dead renders   $266.42
+  #     + four re-dispatches            $ 5.92   ->  $272.34
+  # Cap 276.0 covers that and still bites above it. Real cost of the dead runs: a few minutes of
+  # A100 each, well under a dollar total. (Chain cap history: bruno_v9_stage3.yaml.)
+  # RESIZED ONCE 2026-09-03 (plan Part D said one resize; this is it), arithmetic recorded:
+  #     ledger after the 2512 weights download        $278.57
+  #     + this render and its stage-4 twin, 2 x $0.98  $280.53   (1.64 x 0.4h x 1.5 x 1 life)
+  #     + v10 preprocess ceiling                      $282.03   (assumed $1.50)
+  #     + E1 stacking grid                            $283.53   (assumed $1.50)
+  #     + v10 training, 11 lives                      $329.53   (1.64 x 1.7h x 1.5 x 11)
+  # RESIZED 2026-09-04 for MY defect: the first band dispatch (fc-01M1NXKXBTVP88ZH54HEEKG5G1) went out with the
+  # placeholder still in the band (the fill step failed on a /tmp path the Windows python cannot see, and
+  # the dispatch was not gated on it). Cancelled; $2.95 booked for nothing (~$0.20 real). Ceilings:
+  #     booked incl. the dead band dispatch   $587.55
+  #     + this re-dispatch                    $590.50
+  #     + the resume after the container timeout $592.96   (fits; no resize)
+  # RESIZED 2026-09-04 for the E01 stills: $592.96 booked + $2.95 here = $595.91 > 595.
+  session_cap_usd: 600.0
+  # Renders are dispatched DETACHED; the local watch is informational only, so it is short -
+  # four sequential dispatches at the 300 s default would spend 20 min just waiting to return.
+  dispatch_watch_seconds: 30
+
+seed: 42

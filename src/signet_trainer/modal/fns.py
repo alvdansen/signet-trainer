@@ -3051,6 +3051,95 @@ def download_wan_weights() -> str:
     )
 
 
+#: Wan 2.2 A14B components — transcribed from lora-gym ``train_wan22_i2v.py:331-343`` (the two
+#: Comfy-Org repackagings + the umT5 encoder from the Wan 2.1 I2V release, shared across
+#: generations). fp16 experts: musubi's ``--fp8_base --fp8_scaled`` quantises at load, so the
+#: full-precision files are what the oracle trains from. The ``t2v`` pair is the same repo's
+#: ``wan2.2_t2v_*`` files, named by the same convention; the T2V template in lora-gym uses them.
+WAN22_COMFY_REPO = "Comfy-Org/Wan_2.2_ComfyUI_Repackaged"
+WAN22_COMPONENTS: dict[str, tuple[str, str]] = {
+    "dit_i2v_high": (WAN22_COMFY_REPO, "split_files/diffusion_models/wan2.2_i2v_high_noise_14B_fp16.safetensors"),
+    "dit_i2v_low": (WAN22_COMFY_REPO, "split_files/diffusion_models/wan2.2_i2v_low_noise_14B_fp16.safetensors"),
+    "dit_t2v_high": (WAN22_COMFY_REPO, "split_files/diffusion_models/wan2.2_t2v_high_noise_14B_fp16.safetensors"),
+    "dit_t2v_low": (WAN22_COMFY_REPO, "split_files/diffusion_models/wan2.2_t2v_low_noise_14B_fp16.safetensors"),
+    "vae": ("Comfy-Org/Wan_2.1_ComfyUI_repackaged", "split_files/vae/wan_2.1_vae.safetensors"),
+    "t5": ("Wan-AI/Wan2.1-I2V-14B-720P", "models_t5_umt5-xxl-enc-bf16.pth"),
+}
+WAN22_LOCAL_ROOT = "wan2.2"
+
+
+@app.function(
+    image=download_image,
+    volumes={**WEIGHTS_MOUNT},
+    secrets=[huggingface_secret],
+    timeout=TWENTY_FOUR_HOURS,  # two 28.6 GB experts + 11 GB umT5 per task.
+)
+def download_wan22_weights(task: str = "i2v") -> str:
+    """One-time download of the Wan 2.2 A14B components for ``task`` into the weights Volume.
+
+    The ``wan_generation: '2.2'`` sibling of :func:`download_wan_weights`, and the same departure
+    from its oracle for the same reason: lora-gym ``hf_hub_download``s inside the training
+    function against an ``hf-hub-cache`` Volume; signet stages a declared, inspectable weight set
+    so the run that trains an adapter is not the run that decides which bytes it trained on.
+
+    Both experts for ``task`` are staged in one call because a Wan 2.2 concept is two runs — one
+    per expert — and the VAE and umT5 they share. Layout written::
+
+        <WEIGHTS_DIR>/wan2.2/wan2.2_<task>_high_noise_14B_fp16.safetensors -> model_id (wan_expert: high)
+        <WEIGHTS_DIR>/wan2.2/wan2.2_<task>_low_noise_14B_fp16.safetensors  -> model_id (wan_expert: low)
+        <WEIGHTS_DIR>/wan2.2/wan_2.1_vae.safetensors                       -> vae_id
+        <WEIGHTS_DIR>/wan2.2/models_t5_umt5-xxl-enc-bf16.pth               -> text_encoder_id
+
+    No CLIP: the A14B family has no open-CLIP branch, and ``clip_id`` is refused under 2.2.
+    """
+    import os
+    import shutil
+
+    from huggingface_hub import hf_hub_download
+
+    if task not in ("i2v", "t2v"):
+        raise ValueError(f"download_wan22_weights: task must be 'i2v' or 't2v', got {task!r}")
+    wanted = (f"dit_{task}_high", f"dit_{task}_low", "vae", "t5")
+
+    root = WEIGHTS_DIR / WAN22_LOCAL_ROOT
+    root.mkdir(parents=True, exist_ok=True)
+
+    written: dict[str, tuple[str, float]] = {}
+    for key in wanted:
+        repo_id, filename = WAN22_COMPONENTS[key]
+        leaf = filename.rsplit("/", 1)[-1]
+        destination = root / leaf
+        if destination.exists() and destination.stat().st_size > 0:
+            written[key] = (leaf, destination.stat().st_size / (1024**3))
+            print(f"[download_wan22_weights] {key}: {leaf} already present, skipping.")
+            continue
+        cached = hf_hub_download(repo_id=repo_id, filename=filename)
+        # COPY, not symlink — the Volume must hold the bytes (see download_wan_weights).
+        shutil.copyfile(cached, destination)
+        size_gb = os.path.getsize(destination) / (1024**3)
+        written[key] = (leaf, size_gb)
+        print(f"[download_wan22_weights] {key}: {repo_id}/{filename} -> {destination} ({size_gb:.1f} GB)")
+
+    weights_vol.commit()  # Pitfall 3 commit-or-vanish.
+
+    summary = ", ".join(f"{key} {leaf} {gb:.1f} GB" for key, (leaf, gb) in written.items())
+    ids = chr(10).join(
+        f"          {field}: {WAN22_LOCAL_ROOT}/{written[key][0]}"
+        for key, field in (
+            (f"dit_{task}_high", "model_id  (wan_expert: high)"),
+            (f"dit_{task}_low", "model_id  (wan_expert: low)"),
+            ("vae", "vae_id"),
+            ("t5", "text_encoder_id"),
+        )
+        if key in written
+    )
+    return (
+        f"[download_wan22_weights] {len(written)}/4 component(s) for task {task} in {root}: "
+        f"{summary}; committed. Declare them in your `model:` block (wan_generation: '2.2', "
+        f"wan_task: {task}, NO clip_id):" + chr(10) + ids
+    )
+
+
 # --------------------------------------------------------------------------------------------------
 # Phase-2 GPU loader smoke (SC#1 / D-04). Loads the LTX-2.3 components via the ported
 # load_ltxv_components, prints the transformer/VAE/Gemma/scheduler shapes, ASSERTS them against the
@@ -8513,12 +8602,23 @@ def wan_train(
     dit_id: str,
     vae_id: str,
     t5_id: str,
-    clip_id: str,
+    clip_id: str | None,
     output_dir: str,
     output_name: str,
     seed: int,
+    generation: str,
+    task: str,
+    expert: str | None,
+    blocks_to_swap: int,
 ) -> str:
-    """Stage 1-of-1 (wan) — the gated musubi-tuner Wan 2.1 round: cache, cache, train.
+    """Stage 1-of-1 (wan) — the gated musubi-tuner Wan round: cache, cache, train.
+
+    TWO GENERATIONS, ONE STAGE. ``generation`` selects the locked recipe: ``"2.1"`` renders
+    ``runners/wan_musubi.wan_stage_argv`` (t2v-14B, four components incl. ``clip_id``);
+    ``"2.2"`` renders ``wan22_stage_argv`` (A14B, ONE expert per run — ``expert`` says which,
+    ``task`` picks t2v/i2v, ``clip_id`` must be ``None``, ``blocks_to_swap`` goes to musubi's own
+    offloader). The loop, the commit points and the settled-adapter logic below are shared;
+    only the argv differs, and both argv builders live in the one pydantic-free runner module.
 
     ⛔ NO ``config_yaml`` PARAMETER, and its absence is load-bearing rather than an omission. Every
     other train stage in this file takes the recipe BY VALUE as YAML text and re-validates it
@@ -8573,13 +8673,41 @@ def wan_train(
 
     from signet_trainer.modal.app import MUSUBI_TUNER_ROOT  # noqa: PLC0415
     from signet_trainer.runners.wan_musubi import (  # noqa: PLC0415
+        WAN22_MUSUBI_RECIPE,
         WAN_MUSUBI_RECIPE,
         WanComponents,
+        wan22_stage_argv,
         wan_stage_argv,
     )
 
     # -- (1) the checkout + launcher, before any weight is touched ---------------------------------
     _wan_cold_path_probe("wan_train", MUSUBI_TUNER_ROOT)
+
+    # -- (1b) the generation switch, refused before any weight is touched ------------------------
+    # The schema refuses every one of these at config load; they are re-asserted here because
+    # this is the ONE stage that cannot re-parse its config in-container (see the docstring),
+    # so a threading bug between the entrypoint and this signature would otherwise surface as a
+    # musubi argparse error after the cache passes have already run.
+    if generation not in ("2.1", "2.2"):
+        raise ValueError(f"[wan_train] unknown generation {generation!r}; legal: '2.1', '2.2'")
+    is_wan22 = generation == "2.2"
+    if is_wan22 and expert not in ("high", "low"):
+        raise ValueError(
+            f"[wan_train] generation 2.2 needs expert 'high' or 'low', got {expert!r} — one LoRA "
+            f"per expert is the method; a run that does not say which side of the boundary it "
+            f"trains has no window to give musubi."
+        )
+    if is_wan22 and clip_id:
+        raise ValueError(
+            f"[wan_train] generation 2.2 was handed clip_id={clip_id!r}: Wan 2.2 A14B has no "
+            f"open-CLIP branch and no pass receives --clip. The schema refuses this; a value "
+            f"arriving here is a threading bug."
+        )
+    if not is_wan22 and not clip_id:
+        raise ValueError(
+            "[wan_train] generation 2.1 needs clip_id (musubi's --clip, the open-CLIP encoder "
+            "alongside umT5); None arrived."
+        )
 
     # -- (2) the dataset TOML lands BESIDE the adapter, and commits before the round starts --------
     run_root = CHECKPOINTS_DIR / output_dir
@@ -8612,40 +8740,61 @@ def wan_train(
         dit=str(WEIGHTS_DIR / dit_id),
         vae=str(WEIGHTS_DIR / vae_id),
         t5=str(WEIGHTS_DIR / t5_id),
-        clip=str(WEIGHTS_DIR / clip_id),
+        clip=str(WEIGHTS_DIR / clip_id) if clip_id else None,
     )
-    absent = [
-        f"{name}={path}"
-        for name, path in (
-            ("dit", components.dit),
-            ("vae", components.vae),
-            ("t5", components.t5),
-            ("clip", components.clip),
-        )
-        if not Path(path).exists()
-    ]
+    expected = [("dit", components.dit), ("vae", components.vae), ("t5", components.t5)]
+    if components.clip is not None:
+        expected.append(("clip", components.clip))
+    absent = [f"{name}={path}" for name, path in expected if not Path(path).exists()]
     if absent:
         raise RuntimeError(
-            f"[wan_train] {len(absent)} of 4 Wan components are not on the weights Volume: "
+            f"[wan_train] {len(absent)} of {len(expected)} Wan components are not on the weights "
+            f"Volume: "
             f"{absent}. signet resolves weights from {WEIGHTS_DIR} rather than hf_hub_download-ing "
             f"them per container (train_kohya.py:69-92 does the latter, which re-pulls 30+ GiB on "
             f"every retry and makes the round non-reproducible). Upload them to the weights Volume "
             f"under these ids and re-dispatch; nothing has been spent on compute yet."
         )
     print(
-        f"[wan_train] 4 of 4 components resolved under {WEIGHTS_DIR}: dit={dit_id} vae={vae_id} "
-        f"t5={t5_id} clip={clip_id}"
+        f"[wan_train] {len(expected)} of {len(expected)} components resolved under {WEIGHTS_DIR}: "
+        f"dit={dit_id} vae={vae_id} t5={t5_id} clip={clip_id or '(none — Wan 2.2)'}"
     )
 
     # -- (4) the three passes, IN ORDER, each checked -----------------------------------------------
-    stages = wan_stage_argv(
-        dataset_config=str(toml_path),
-        components=components,
-        output_dir=str(run_root),
-        output_name=output_name,
-        seed=seed,
-        recipe=WAN_MUSUBI_RECIPE,
-    )
+    if is_wan22:
+        assert expert is not None  # asserted above; narrows the type for the call
+        stages = wan22_stage_argv(
+            dataset_config=str(toml_path),
+            components=components,
+            task_mode=task,
+            expert=expert,
+            output_dir=str(run_root),
+            output_name=output_name,
+            seed=seed,
+            blocks_to_swap=blocks_to_swap,
+            recipe=WAN22_MUSUBI_RECIPE,
+        )
+        window = WAN22_MUSUBI_RECIPE.window(task, expert)
+        per_expert = WAN22_MUSUBI_RECIPE.expert(expert)
+        recipe_line = (
+            f"task={WAN22_MUSUBI_RECIPE.task(task)} expert={expert} timesteps={window[0]}-{window[1]} "
+            f"network_dim={per_expert.network_dim} lr={per_expert.learning_rate} "
+            f"epochs={per_expert.max_train_epochs} blocks_to_swap={blocks_to_swap} seed={seed}"
+        )
+    else:
+        stages = wan_stage_argv(
+            dataset_config=str(toml_path),
+            components=components,
+            output_dir=str(run_root),
+            output_name=output_name,
+            seed=seed,
+            recipe=WAN_MUSUBI_RECIPE,
+        )
+        recipe_line = (
+            f"task={WAN_MUSUBI_RECIPE.task} network_dim={WAN_MUSUBI_RECIPE.network_dim} "
+            f"epochs={WAN_MUSUBI_RECIPE.max_train_epochs} seed={seed}"
+        )
+    print(f"[wan_train] generation {generation} recipe: {recipe_line}")
     completed = 0
     elapsed: list[str] = []
 
@@ -8713,9 +8862,8 @@ def wan_train(
     summary = (
         f"[wan_train] done — {completed}/{len(stages)} stage(s) completed ({', '.join(elapsed)}), "
         f"{len(adapters)} adapter file(s) committed to signe-trainer-checkpoints under "
-        f"{output_dir}/: {adapters or 'NONE'}. Dataset: {toml_path}. Recipe: task="
-        f"{WAN_MUSUBI_RECIPE.task} network_dim={WAN_MUSUBI_RECIPE.network_dim} "
-        f"epochs={WAN_MUSUBI_RECIPE.max_train_epochs} seed={seed}."
+        f"{output_dir}/: {adapters or 'NONE'}. Dataset: {toml_path}. Generation {generation} "
+        f"recipe: {recipe_line}."
     )
     print(summary)
     return summary

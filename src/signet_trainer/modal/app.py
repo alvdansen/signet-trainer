@@ -633,6 +633,11 @@ wan_musubi_image = (
     # ⛔ pydantic 1.10.13 — musubi's pin, and the reason this image cannot load a SignetConfig. See
     # the ⛔⛔ banner. ``albumentations==1.4.3`` and ``hf_transfer`` are likewise transcribed.
     .pip_install("pydantic==1.10.13", "hf_transfer", "albumentations==1.4.3")
+    # ``tensorboard`` — the Wan 2.2 recipe carries lora-gym's ``--log_with tensorboard``
+    # (train_wan22_i2v.py:421) and at the pinned musubi SHA tensorboard sits in pyproject's
+    # [dependency-groups] dev list, NOT in [project].dependencies, so ``pip install -e .``
+    # above does not bring it. accelerate's tracker init would fail AFTER both cache passes.
+    .pip_install("tensorboard")
     .env({"HF_HUB_ENABLE_HF_TRANSFER": "1"})
     # CODE ONLY: the signet package, for ``signet_trainer.modal.app`` (imported by fns.py at module
     # load) and ``signet_trainer.runners.wan_musubi`` (the recipe + argv builders). NO WEIGHTS, and
