@@ -46,6 +46,7 @@ _SOURCES_OPT_IN = {
     "wan22_bruno_i2v_high.example.yaml",
     # its live twin (session ledger/cap keys): the Step 1 definition-of-done run, 2026-09-04
     "bruno_wan22_i2v_high.yaml",
+    "bruno_wan22_i2v_low.yaml",
     # The oracle-run record (2026-08-21): the smoke copy that produced the wan reference artifact
     # (first live dispatch, 16 epochs, wan_reference/wan21_kaboom.safetensors). Deliberately kept
     # in configs/ as the reproducibility record; sole delta from the example is modal caps.
@@ -74,6 +75,7 @@ _WAN_SOURCES = {
     "wan22_bruno_i2v_high.example.yaml",
     # its live twin (session ledger/cap keys): the Step 1 definition-of-done run, 2026-09-04
     "bruno_wan22_i2v_high.yaml",
+    "bruno_wan22_i2v_low.yaml",
 }
 
 
